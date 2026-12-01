@@ -2,23 +2,59 @@ name: phone
 on:
   workflow_dispatch:
     inputs:
-      password: { description: "VNC password", required: true }
-      minutes: { description: "Minutes to keep alive", default: "60" }
-      nonce: { description: "Launch id from the app", required: true }
+      password:
+        description: "VNC password"
+        required: true
+      minutes:
+        description: "Minutes to keep alive"
+        default: "60"
+      nonce:
+        description: "Launch id from the app"
+        required: true
 permissions:
   contents: write
+env:
+  VNC_PASS: ${{ inputs.password }}
+  MINUTES: ${{ inputs.minutes }}
+  NONCE: ${{ inputs.nonce }}
+  GH_PUSH_TOKEN: ${{ github.token }}
+  REPO: ${{ github.repository }}
+  RUN_ID: ${{ github.run_id }}
 jobs:
   phone:
     runs-on: ubuntu-latest
     timeout-minutes: 340
     steps:
-      - uses: actions/checkout@v4
       - name: Mask password
-        run: echo "::add-mask::${{ inputs.password }}"
+        run: echo "::add-mask::$VNC_PASS"
+      - name: Write helper scripts
+        run: |
+          cat > /tmp/publish.sh <<'PUB'
+          #!/bin/bash
+          # usage: publish.sh STATE  (reads /tmp/tunnel_url if present)
+          STATE="$1"
+          URL=$(cat /tmp/tunnel_url 2>/dev/null || true)
+          rm -rf /tmp/st && mkdir -p /tmp/st && cd /tmp/st || exit 1
+          git init -q
+          git checkout -q -b phone-status
+          printf '{"state":"%s","url":"%s","run_id":%s,"nonce":"%s"}\n' "$STATE" "$URL" "$RUN_ID" "$NONCE" > status.json
+          git add status.json
+          git -c user.name=bot -c user.email=bot@users.noreply.github.com commit -q -m "status $STATE"
+          git push -q -f "https://x-access-token:${GH_PUSH_TOKEN}@github.com/${REPO}.git" phone-status
+          PUB
+          cat > /tmp/run.sh <<'RUN'
+          #!/bin/bash
+          set -x
+          adb devices
+          bash /tmp/publish.sh ready
+          sleep $(( MINUTES * 60 ))
+          RUN
+          chmod +x /tmp/publish.sh /tmp/run.sh
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
       - name: Install display and streaming tools
         run: |
           sudo apt-get update
@@ -26,8 +62,6 @@ jobs:
           curl -fsSL -o cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
           chmod +x cloudflared
       - name: Start display, VNC, noVNC, tunnel
-        env:
-          VNC_PASS: ${{ inputs.password }}
         run: |
           Xvfb :0 -screen 0 540x1000x24 &
           sleep 2
@@ -35,27 +69,16 @@ jobs:
           x11vnc -display :0 -passwd "$VNC_PASS" -forever -shared -rfbport 5900 -bg -o /tmp/x11vnc.log
           websockify -D --web /usr/share/novnc 6080 localhost:5900
           nohup ./cloudflared tunnel --no-autoupdate --url http://localhost:6080 > /tmp/cf.log 2>&1 &
+          URL=""
           for i in $(seq 1 30); do
             URL=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' /tmp/cf.log | head -1 || true)
-            [ -n "$URL" ] && break
+            if [ -n "$URL" ]; then break; fi
             sleep 2
           done
           echo "$URL" > /tmp/tunnel_url
           test -n "$URL"
-      - name: Publish status
-        run: |
-          publish() {
-            URL=$(cat /tmp/tunnel_url)
-            mkdir -p /tmp/st && cd /tmp/st && rm -rf .git && git init -q
-            git checkout -q -b phone-status
-            printf '{"state":"%s","url":"%s","run_id":%s,"nonce":"%s"}\n' "$1" "$URL" "${{ github.run_id }}" "${{ inputs.nonce }}" > status.json
-            git add status.json
-            git -c user.name=bot -c user.email=bot@users.noreply.github.com commit -q -m "status $1"
-            git push -q -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" phone-status
-            cd - >/dev/null
-          }
-          publish booting
-          declare -f publish > /tmp/publish.sh
+      - name: Publish booting status
+        run: bash /tmp/publish.sh booting
       - name: Run emulator
         uses: reactivecircus/android-emulator-runner@v2
         env:
@@ -66,13 +89,8 @@ jobs:
           arch: x86_64
           profile: pixel_5
           disable-animations: true
-          emulator-options: -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -skin 540x1000
-          script: |
-            source /tmp/publish.sh
-            URL=$(cat /tmp/tunnel_url)
-            mkdir -p /tmp/st && cd /tmp/st
-            printf '{"state":"ready","url":"%s","run_id":%s,"nonce":"%s"}\n' "$URL" "${{ github.run_id }}" "${{ inputs.nonce }}" > status.json
-            git add status.json
-            git -c user.name=bot -c user.email=bot@users.noreply.github.com commit -q -m ready
-            git push -q -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" phone-status
-            sleep $(( ${{ inputs.minutes }} * 60 ))
+          emulator-options: -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect
+          script: bash /tmp/run.sh
+      - name: Publish failure status
+        if: failure()
+        run: bash /tmp/publish.sh failed
