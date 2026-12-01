@@ -39,6 +39,8 @@ jobs:
           git checkout -q -b phone-status
           printf '{"state":"%s","url":"%s","run_id":%s,"nonce":"%s"}\n' "$STATE" "$URL" "$RUN_ID" "$NONCE" > status.json
           git add status.json
+          if [ -f /tmp/shot.png ]; then cp /tmp/shot.png shot.png; git add shot.png; fi
+          if [ -f /tmp/scrcpy.log ]; then tail -n 40 /tmp/scrcpy.log > scrcpy.log; git add scrcpy.log; fi
           git -c user.name=bot -c user.email=bot@users.noreply.github.com commit -q -m "status $STATE"
           git push -q -f "https://x-access-token:${GH_PUSH_TOKEN}@github.com/${REPO}.git" phone-status
           PUB
@@ -46,6 +48,13 @@ jobs:
           #!/bin/bash
           set -x
           adb devices
+          adb wait-for-device
+          adb shell input keyevent 82 || true
+          export DISPLAY=:0
+          SDL_VIDEODRIVER=x11 SDL_RENDER_DRIVER=software nohup scrcpy --no-audio --max-size 1000 --window-borderless --window-x 0 --window-y 0 --window-title phone > /tmp/scrcpy.log 2>&1 &
+          sleep 15
+          xwd -root -display :0 -silent 2>/dev/null | convert xwd:- -resize 50% /tmp/shot.png || true
+          cat /tmp/scrcpy.log || true
           bash /tmp/publish.sh ready
           sleep $(( MINUTES * 60 ))
           RUN
@@ -58,7 +67,7 @@ jobs:
       - name: Install display and streaming tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb x11vnc novnc websockify libpulse0 libxkbfile1 libnss3 libxcb-cursor0
+          sudo apt-get install -y xvfb x11vnc novnc websockify libpulse0 libxkbfile1 libnss3 libxcb-cursor0 scrcpy x11-apps x11-xserver-utils imagemagick
           curl -fsSL -o cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
           chmod +x cloudflared
       - name: Start display, VNC, noVNC, tunnel
@@ -66,6 +75,7 @@ jobs:
           Xvfb :0 -screen 0 540x1000x24 &
           sleep 2
           export DISPLAY=:0
+          xsetroot -solid black || true
           x11vnc -display :0 -passwd "$VNC_PASS" -forever -shared -rfbport 5900 -bg -o /tmp/x11vnc.log
           websockify -D --web /usr/share/novnc 6080 localhost:5900
           nohup ./cloudflared tunnel --no-autoupdate --url http://localhost:6080 > /tmp/cf.log 2>&1 &
@@ -89,7 +99,7 @@ jobs:
           arch: x86_64
           profile: pixel_5
           disable-animations: true
-          emulator-options: -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect
+          emulator-options: -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect
           script: bash /tmp/run.sh
       - name: Publish failure status
         if: failure()
