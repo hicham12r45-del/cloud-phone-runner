@@ -1,0 +1,78 @@
+name: phone
+on:
+  workflow_dispatch:
+    inputs:
+      password: { description: "VNC password", required: true }
+      minutes: { description: "Minutes to keep alive", default: "60" }
+      nonce: { description: "Launch id from the app", required: true }
+permissions:
+  contents: write
+jobs:
+  phone:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+      - name: Mask password
+        run: echo "::add-mask::${{ inputs.password }}"
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - name: Install display and streaming tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb x11vnc novnc websockify libpulse0 libxkbfile1 libnss3 libxcb-cursor0
+          curl -fsSL -o cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          chmod +x cloudflared
+      - name: Start display, VNC, noVNC, tunnel
+        env:
+          VNC_PASS: ${{ inputs.password }}
+        run: |
+          Xvfb :0 -screen 0 540x1000x24 &
+          sleep 2
+          export DISPLAY=:0
+          x11vnc -display :0 -passwd "$VNC_PASS" -forever -shared -rfbport 5900 -bg -o /tmp/x11vnc.log
+          websockify -D --web /usr/share/novnc 6080 localhost:5900
+          nohup ./cloudflared tunnel --no-autoupdate --url http://localhost:6080 > /tmp/cf.log 2>&1 &
+          for i in $(seq 1 30); do
+            URL=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' /tmp/cf.log | head -1 || true)
+            [ -n "$URL" ] && break
+            sleep 2
+          done
+          echo "$URL" > /tmp/tunnel_url
+          test -n "$URL"
+      - name: Publish status
+        run: |
+          publish() {
+            URL=$(cat /tmp/tunnel_url)
+            mkdir -p /tmp/st && cd /tmp/st && rm -rf .git && git init -q
+            git checkout -q -b phone-status
+            printf '{"state":"%s","url":"%s","run_id":%s,"nonce":"%s"}\n' "$1" "$URL" "${{ github.run_id }}" "${{ inputs.nonce }}" > status.json
+            git add status.json
+            git -c user.name=bot -c user.email=bot@users.noreply.github.com commit -q -m "status $1"
+            git push -q -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" phone-status
+            cd - >/dev/null
+          }
+          publish booting
+          declare -f publish > /tmp/publish.sh
+      - name: Run emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        env:
+          DISPLAY: ":0"
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_5
+          disable-animations: true
+          emulator-options: -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -skin 540x1000
+          script: |
+            source /tmp/publish.sh
+            URL=$(cat /tmp/tunnel_url)
+            mkdir -p /tmp/st && cd /tmp/st
+            printf '{"state":"ready","url":"%s","run_id":%s,"nonce":"%s"}\n' "$URL" "${{ github.run_id }}" "${{ inputs.nonce }}" > status.json
+            git add status.json
+            git -c user.name=bot -c user.email=bot@users.noreply.github.com commit -q -m ready
+            git push -q -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" phone-status
+            sleep $(( ${{ inputs.minutes }} * 60 ))
