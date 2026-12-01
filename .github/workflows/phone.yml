@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       password:
-        description: "VNC password"
+        description: "Phone password"
         required: true
       minutes:
         description: "Minutes to keep alive"
@@ -14,7 +14,7 @@ on:
 permissions:
   contents: write
 env:
-  VNC_PASS: ${{ inputs.password }}
+  PHONE_PASS: ${{ inputs.password }}
   MINUTES: ${{ inputs.minutes }}
   NONCE: ${{ inputs.nonce }}
   GH_PUSH_TOKEN: ${{ github.token }}
@@ -26,7 +26,7 @@ jobs:
     timeout-minutes: 340
     steps:
       - name: Mask password
-        run: echo "::add-mask::$VNC_PASS"
+        run: echo "::add-mask::$PHONE_PASS"
       - name: Write helper scripts
         run: |
           cat > /tmp/publish.sh <<'PUB'
@@ -40,21 +40,225 @@ jobs:
           printf '{"state":"%s","url":"%s","run_id":%s,"nonce":"%s"}\n' "$STATE" "$URL" "$RUN_ID" "$NONCE" > status.json
           git add status.json
           if [ -f /tmp/shot.png ]; then cp /tmp/shot.png shot.png; git add shot.png; fi
-          if [ -f /tmp/scrcpy.log ]; then tail -n 40 /tmp/scrcpy.log > scrcpy.log; git add scrcpy.log; fi
+          if [ -f /tmp/server.log ]; then tail -n 40 /tmp/server.log > server.log; git add server.log; fi
           git -c user.name=bot -c user.email=bot@users.noreply.github.com commit -q -m "status $STATE"
           git push -q -f "https://x-access-token:${GH_PUSH_TOKEN}@github.com/${REPO}.git" phone-status
           PUB
+          cat > /tmp/phone_server.py <<'PYSRV'
+          #!/usr/bin/env python3
+          """Tiny web remote for an Android emulator/device over adb. Stdlib + optional Pillow."""
+          import hmac, io, json, os, subprocess, sys, threading, time
+          from http.cookies import SimpleCookie
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+          from urllib.parse import urlparse, parse_qs
+
+          ADB = os.environ.get("ADB", "adb")
+          TOKEN = os.environ.get("PHONE_TOKEN", "")
+          PORT = int(os.environ.get("PORT", "8080"))
+          MAXW = int(os.environ.get("MAXW", "540"))
+          QUALITY = int(os.environ.get("QUALITY", "55"))
+          try:
+              from PIL import Image
+          except Exception:
+              Image = None
+
+          state = {"jpg": b"", "seq": 0, "w": 0, "h": 0, "err": "starting", "mime": "image/jpeg"}
+          lock = threading.Lock()
+
+          def adb(*args, timeout=15, binary=False):
+              p = subprocess.run([ADB, *args], capture_output=True, timeout=timeout)
+              return p.stdout if binary else p.stdout.decode("utf-8", "replace")
+
+          def png_size(b):
+              return int.from_bytes(b[16:20], "big"), int.from_bytes(b[20:24], "big")
+
+          def capture_loop():
+              while True:
+                  t0 = time.time()
+                  try:
+                      png = adb("exec-out", "screencap", "-p", binary=True)
+                      if len(png) < 100 or png[:4] != b"\x89PNG":
+                          raise RuntimeError("screencap returned no image")
+                      w, h = png_size(png)
+                      if Image:
+                          im = Image.open(io.BytesIO(png)).convert("RGB")
+                          if im.width > MAXW:
+                              im = im.resize((MAXW, max(1, round(im.height * MAXW / im.width))))
+                          buf = io.BytesIO()
+                          im.save(buf, "JPEG", quality=QUALITY)
+                          data, mime = buf.getvalue(), "image/jpeg"
+                      else:
+                          data, mime = png, "image/png"
+                      with lock:
+                          state.update(jpg=data, mime=mime, w=w, h=h, err="", seq=state["seq"] + 1)
+                  except Exception as e:
+                      with lock:
+                          state["err"] = str(e)[:200]
+                      time.sleep(1)
+                  time.sleep(max(0.05, 0.25 - (time.time() - t0)))
+
+          def px(fx, fy):
+              with lock:
+                  w, h = state["w"], state["h"]
+              if not w or not h:
+                  raise RuntimeError("no screen yet")
+              fx = min(max(float(fx), 0.0), 1.0); fy = min(max(float(fy), 0.0), 1.0)
+              return str(min(w - 1, round(fx * w))), str(min(h - 1, round(fy * h)))
+
+          def sh_quote(s):
+              return "'" + s.replace("'", "'\\''") + "'"
+
+          def type_text(text):
+              if not text.isascii():
+                  raise RuntimeError("adb input text only supports ASCII")
+              enc = text.replace(" ", "%s").replace("\n", "%s")
+              adb("shell", "input", "text", sh_quote(enc))
+              if text.endswith("\n"):
+                  adb("shell", "input", "keyevent", "66")
+
+          KEYS = {"back": "4", "home": "3", "recents": "187", "enter": "66", "del": "67", "power": "26", "up": "19", "down": "20"}
+
+          def act(path, d):
+              if path == "/api/tap":
+                  x, y = px(d["fx"], d["fy"]); adb("shell", "input", "tap", x, y)
+              elif path == "/api/swipe":
+                  x1, y1 = px(d["fx1"], d["fy1"]); x2, y2 = px(d["fx2"], d["fy2"])
+                  ms = str(int(min(max(float(d.get("ms", 200)), 50), 3000)))
+                  adb("shell", "input", "swipe", x1, y1, x2, y2, ms)
+              elif path == "/api/key":
+                  adb("shell", "input", "keyevent", KEYS[d["name"]])
+              elif path == "/api/text":
+                  type_text(str(d["text"]))
+              else:
+                  raise KeyError(path)
+
+          PAGE = r"""<!doctype html><html><head><meta charset=utf-8>
+          <meta name=viewport content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+          <title>Cloud Phone</title><style>
+          html,body{margin:0;height:100%;background:#111;color:#ddd;font-family:sans-serif;overflow:hidden}
+          #wrap{display:flex;flex-direction:column;height:100%}
+          #scr{flex:1;min-height:0;display:flex;align-items:center;justify-content:center}
+          #img{max-width:100%;max-height:100%;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-user-drag:none}
+          #bar{display:flex;gap:6px;padding:6px;background:#222}
+          #bar button{flex:1;padding:12px 0;font-size:16px;border:0;border-radius:8px;background:#444;color:#fff}
+          #txt{display:flex;gap:6px;padding:0 6px 6px;background:#222}
+          #txt input{flex:1;min-width:0;padding:10px;font-size:16px;border-radius:8px;border:0}
+          #txt button{padding:10px 14px;font-size:16px;border:0;border-radius:8px;background:#2a6;color:#fff}
+          #st{position:absolute;top:2px;left:4px;font-size:11px;opacity:.7}
+          </style></head><body><div id=wrap><div id=scr><img id=img alt="" draggable=false></div>
+          <div id=bar><button data-k=back>&#9664;</button><button data-k=home>&#9679;</button><button data-k=recents>&#9632;</button><button data-k=del>&#9003;</button><button data-k=power>&#9211;</button></div>
+          <div id=txt><input id=in placeholder="Type text (ASCII)" autocomplete=off autocapitalize=off><button id=send>Send</button><button id=ent style="background:#357">Enter</button></div></div>
+          <div id=st></div>
+          <script>
+          const T=new URLSearchParams(location.search).get('t')||'';
+          const q='t='+encodeURIComponent(T);
+          const img=document.getElementById('img'),st=document.getElementById('st');
+          let last=0,busy=false;
+          async function loop(){
+            for(;;){
+              try{
+                const r=await fetch('frame?'+q+'&after='+last,{cache:'no-store'});
+                if(r.status==200){const b=await r.blob();const u=URL.createObjectURL(b);const o=img.src;img.src=u;if(o.startsWith('blob:'))URL.revokeObjectURL(o);last=+r.headers.get('X-Seq')||last;st.textContent='';}
+                else if(r.status==204){st.textContent=r.headers.get('X-Err')||'';await new Promise(s=>setTimeout(s,300));}
+                else if(r.status==401){st.textContent='unauthorized';await new Promise(s=>setTimeout(s,2000));}
+                else await new Promise(s=>setTimeout(s,1000));
+              }catch(e){st.textContent='reconnecting...';await new Promise(s=>setTimeout(s,1000));}
+            }
+          }
+          loop();
+          function post(p,d){return fetch(p+'?'+q,{method:'POST',body:JSON.stringify(d),headers:{'Content-Type':'application/json'}}).catch(()=>{});}
+          function frac(e){const r=img.getBoundingClientRect();return [Math.min(1,Math.max(0,(e.clientX-r.left)/r.width)),Math.min(1,Math.max(0,(e.clientY-r.top)/r.height)),r];}
+          let down=null;
+          img.addEventListener('pointerdown',e=>{e.preventDefault();img.setPointerCapture(e.pointerId);const [x,y]=frac(e);down={x,y,cx:e.clientX,cy:e.clientY,t:Date.now()};});
+          img.addEventListener('pointerup',e=>{if(!down)return;e.preventDefault();const [x,y]=frac(e);const dt=Date.now()-down.t;const dist=Math.hypot(e.clientX-down.cx,e.clientY-down.cy);
+            if(dist<12){ if(dt>500)post('api/swipe',{fx1:down.x,fy1:down.y,fx2:down.x,fy2:down.y,ms:dt}); else post('api/tap',{fx:down.x,fy:down.y}); }
+            else post('api/swipe',{fx1:down.x,fy1:down.y,fx2:x,fy2:y,ms:Math.min(Math.max(dt,100),1000)});
+            down=null;});
+          img.addEventListener('pointercancel',()=>{down=null;});
+          img.addEventListener('contextmenu',e=>e.preventDefault());
+          document.querySelectorAll('#bar button').forEach(b=>b.onclick=()=>post('api/key',{name:b.dataset.k}));
+          const inp=document.getElementById('in');
+          document.getElementById('send').onclick=()=>{if(inp.value){post('api/text',{text:inp.value});inp.value='';}};
+          document.getElementById('ent').onclick=()=>post('api/key',{name:'enter'});
+          inp.addEventListener('keydown',e=>{if(e.key==='Enter'){document.getElementById('send').click();}});
+          </script></body></html>"""
+
+          class H(BaseHTTPRequestHandler):
+              protocol_version = "HTTP/1.1"
+              def log_message(self, *a): pass
+
+              def authed(self, qs):
+                  if not TOKEN:
+                      return True
+                  cands = [qs.get("t", [""])[0]]
+                  c = SimpleCookie(self.headers.get("Cookie", ""))
+                  if "pt" in c:
+                      cands.append(c["pt"].value)
+                  return any(hmac.compare_digest(x.encode(), TOKEN.encode()) for x in cands if x)
+
+              def send(self, code, body=b"", ctype="text/plain", extra=None):
+                  self.send_response(code)
+                  self.send_header("Content-Type", ctype)
+                  self.send_header("Content-Length", str(len(body)))
+                  self.send_header("Cache-Control", "no-store")
+                  for k, v in (extra or {}).items():
+                      self.send_header(k, v)
+                  self.end_headers()
+                  if body:
+                      self.wfile.write(body)
+
+              def do_GET(self):
+                  u = urlparse(self.path); qs = parse_qs(u.query)
+                  if u.path == "/health":
+                      return self.send(200, b"ok")
+                  if not self.authed(qs):
+                      return self.send(401, b"unauthorized")
+                  if u.path in ("/", "/index.html"):
+                      return self.send(200, PAGE.encode(), "text/html; charset=utf-8")
+                  if u.path == "/frame":
+                      after = int(qs.get("after", ["0"])[0] or 0)
+                      deadline = time.time() + 8
+                      while time.time() < deadline:
+                          with lock:
+                              seq, data, mime, err = state["seq"], state["jpg"], state["mime"], state["err"]
+                          if data and seq != after:
+                              return self.send(200, data, mime, {"X-Seq": str(seq)})
+                          if err and not data:
+                              return self.send(204, b"", extra={"X-Err": err})
+                          time.sleep(0.05)
+                      return self.send(204, b"", extra={"X-Err": ""})
+                  self.send(404, b"not found")
+
+              def do_POST(self):
+                  u = urlparse(self.path); qs = parse_qs(u.query)
+                  if not self.authed(qs):
+                      return self.send(401, b"unauthorized")
+                  try:
+                      n = int(self.headers.get("Content-Length", "0"))
+                      d = json.loads(self.rfile.read(n) or b"{}")
+                      act(u.path, d)
+                      self.send(200, b'{"ok":true}', "application/json")
+                  except Exception as e:
+                      self.send(400, json.dumps({"ok": False, "error": str(e)[:200]}).encode(), "application/json")
+
+          if __name__ == "__main__":
+              if not TOKEN:
+                  print("WARNING: PHONE_TOKEN not set, no auth", file=sys.stderr)
+              threading.Thread(target=capture_loop, daemon=True).start()
+              ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
+          PYSRV
           cat > /tmp/run.sh <<'RUN'
           #!/bin/bash
           set -x
           adb devices
           adb wait-for-device
           adb shell input keyevent 82 || true
-          export DISPLAY=:0
-          SDL_VIDEODRIVER=x11 SDL_RENDER_DRIVER=software nohup scrcpy --no-audio --max-size 1000 --window-borderless --window-x 0 --window-y 0 --window-title phone > /tmp/scrcpy.log 2>&1 &
-          sleep 15
-          xwd -root -display :0 -silent 2>/dev/null | convert xwd:- -resize 50% /tmp/shot.png || true
-          cat /tmp/scrcpy.log || true
+          PHONE_TOKEN="$PHONE_PASS" PORT=8080 nohup python3 /tmp/phone_server.py > /tmp/server.log 2>&1 &
+          for i in $(seq 1 30); do curl -sf http://localhost:8080/health >/dev/null && break; sleep 1; done
+          sleep 4
+          curl -s -o /tmp/frame.jpg -w "frame http %{http_code}\n" -G --data-urlencode "t=$PHONE_PASS" http://localhost:8080/frame || true
+          adb exec-out screencap -p > /tmp/shot.png || true
+          cat /tmp/server.log || true
           bash /tmp/publish.sh ready
           sleep $(( MINUTES * 60 ))
           RUN
@@ -64,21 +268,15 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: Install display and streaming tools
+      - name: Install tunnel and Pillow
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb x11vnc novnc websockify libpulse0 libxkbfile1 libnss3 libxcb-cursor0 scrcpy x11-apps x11-xserver-utils imagemagick
+          sudo apt-get install -y python3-pil
           curl -fsSL -o cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
           chmod +x cloudflared
-      - name: Start display, VNC, noVNC, tunnel
+      - name: Start tunnel
         run: |
-          Xvfb :0 -screen 0 540x1000x24 &
-          sleep 2
-          export DISPLAY=:0
-          xsetroot -solid black || true
-          x11vnc -display :0 -passwd "$VNC_PASS" -forever -shared -rfbport 5900 -bg -o /tmp/x11vnc.log
-          websockify -D --web /usr/share/novnc 6080 localhost:5900
-          nohup ./cloudflared tunnel --no-autoupdate --url http://localhost:6080 > /tmp/cf.log 2>&1 &
+          nohup ./cloudflared tunnel --no-autoupdate --url http://localhost:8080 > /tmp/cf.log 2>&1 &
           URL=""
           for i in $(seq 1 30); do
             URL=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' /tmp/cf.log | head -1 || true)
@@ -91,8 +289,6 @@ jobs:
         run: bash /tmp/publish.sh booting
       - name: Run emulator
         uses: reactivecircus/android-emulator-runner@v2
-        env:
-          DISPLAY: ":0"
         with:
           api-level: 34
           target: google_apis
