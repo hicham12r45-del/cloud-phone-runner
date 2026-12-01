@@ -7,7 +7,7 @@ on:
         required: true
       minutes:
         description: "Minutes to keep alive"
-        default: "60"
+        default: "240"
       nonce:
         description: "Launch id from the app"
         required: true
@@ -23,7 +23,7 @@ env:
 jobs:
   phone:
     runs-on: ubuntu-latest
-    timeout-minutes: 340
+    timeout-minutes: 355
     steps:
       - name: Mask password
         run: echo "::add-mask::$PHONE_PASS"
@@ -40,14 +40,24 @@ jobs:
           printf '{"state":"%s","url":"%s","run_id":%s,"nonce":"%s"}\n' "$STATE" "$URL" "$RUN_ID" "$NONCE" > status.json
           git add status.json
           if [ -f /tmp/shot.png ]; then cp /tmp/shot.png shot.png; git add shot.png; fi
-          if [ -f /tmp/server.log ]; then tail -n 40 /tmp/server.log > server.log; git add server.log; fi
+          if [ -f /tmp/server.log ]; then tail -n 60 /tmp/server.log > server.log; git add server.log; fi
+          if [ -f /tmp/scrcpy.log ]; then tail -n 30 /tmp/scrcpy.log > scrcpy.log; git add scrcpy.log; fi
+          if [ -f /tmp/diag.log ]; then tail -n 40 /tmp/diag.log > diag.log; git add diag.log; fi
+          if [ -f /tmp/run.log ]; then tail -n 60 /tmp/run.log > run.log; git add run.log; fi
           git -c user.name=bot -c user.email=bot@users.noreply.github.com commit -q -m "status $STATE"
           git push -q -f "https://x-access-token:${GH_PUSH_TOKEN}@github.com/${REPO}.git" phone-status
           PUB
           cat > /tmp/phone_server.py <<'PYSRV'
           #!/usr/bin/env python3
-          """Tiny web remote for an Android emulator/device over adb. Stdlib + optional Pillow."""
-          import hmac, io, json, os, subprocess, sys, threading, time
+          """Cloud Phone v6 web remote for an Android emulator/device.
+
+          Video : H.264 (scrcpy-server raw stream, else adb screenrecord) -> WebSocket -> WebCodecs in the browser.
+          Input : scrcpy control socket (real touch down/move/up) when available, else `adb shell input`.
+          Fallback: v5 style screencap polling (/frame) when the browser cannot decode H.264.
+          Stdlib only (Pillow optional, used only for the polling fallback).
+          """
+          import base64, collections, hashlib, hmac, io, json, os, queue, select, socket, struct
+          import subprocess, sys, threading, time
           from http.cookies import SimpleCookie
           from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
           from urllib.parse import urlparse, parse_qs
@@ -55,6 +65,13 @@ jobs:
           ADB = os.environ.get("ADB", "adb")
           TOKEN = os.environ.get("PHONE_TOKEN", "")
           PORT = int(os.environ.get("PORT", "8080"))
+          SCRCPY_JAR = os.environ.get("SCRCPY_JAR", "/tmp/scrcpy-server.jar")
+          SCRCPY_VERSION = os.environ.get("SCRCPY_VERSION", "3.1")
+          SCRCPY_PORT = int(os.environ.get("SCRCPY_PORT", "27183"))
+          VIDEO_MAX = int(os.environ.get("VIDEO_MAX", "960"))        # long side in px
+          VIDEO_BPS = int(os.environ.get("VIDEO_BPS", "4000000"))
+          VIDEO_FPS = int(os.environ.get("VIDEO_FPS", "30"))
+          SOURCE_PREF = os.environ.get("VIDEO_SOURCE", "auto")        # auto | scrcpy | screenrecord | none
           MAXW = int(os.environ.get("MAXW", "540"))
           QUALITY = int(os.environ.get("QUALITY", "55"))
           try:
@@ -62,24 +79,471 @@ jobs:
           except Exception:
               Image = None
 
-          state = {"jpg": b"", "seq": 0, "w": 0, "h": 0, "err": "starting", "mime": "image/jpeg"}
-          lock = threading.Lock()
 
+          def log(*a):
+              print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+          # ---------------------------------------------------------------- adb helpers
           def adb(*args, timeout=15, binary=False):
               p = subprocess.run([ADB, *args], capture_output=True, timeout=timeout)
               return p.stdout if binary else p.stdout.decode("utf-8", "replace")
 
+
+          def sh_quote(s):
+              return "'" + s.replace("'", "'\\''") + "'"
+
+
+          dev = {"pw": 0, "ph": 0}   # physical screen size
+
+
+          def refresh_size():
+              try:
+                  out = adb("shell", "wm", "size", timeout=8)
+                  w = h = 0
+                  for line in out.splitlines():
+                      if "size:" in line:
+                          a, b = line.split(":")[1].strip().split("x")
+                          w, h = int(a), int(b)       # last line (Override) wins
+                  if w and h:
+                      dev["pw"], dev["ph"] = w, h
+              except Exception as e:
+                  log("wm size failed:", e)
+
+
+          # ---------------------------------------------------------------- H.264 hub
+          class Hub:
+              """Receives Annex-B bytes, splits NALs, keeps the last GOP so new clients start instantly."""
+              def __init__(self):
+                  self.lock = threading.Lock()
+                  self.clients = set()
+                  self.sps = self.pps = None
+                  self.gop = []           # list of messages since last keyframe
+                  self.gop_bytes = 0
+                  self.frames = 0
+                  self.bytes = 0
+                  self.last_frame = 0.0
+                  self.source = "none"
+                  self.err = "starting"
+                  self.size = (0, 0)
+
+              @staticmethod
+              def split(buf):
+                  """Return (list of complete nal payloads incl. start code, remainder). The last NAL is
+                  returned as remainder (it may still be growing)."""
+                  idx = []
+                  i = 0
+                  n = len(buf)
+                  while True:
+                      j = buf.find(b"\x00\x00\x01", i)
+                      if j < 0:
+                          break
+                      s = j - 1 if j > 0 and buf[j - 1] == 0 else j
+                      idx.append(s)
+                      i = j + 3
+                  if not idx:
+                      return [], buf
+                  nals = [buf[idx[k]:idx[k + 1]] for k in range(len(idx) - 1)]
+                  return nals, buf[idx[-1]:]
+
+              def push_nals(self, nals):
+                  """Group NALs into access units (one message each; WebCodecs needs exactly one frame per chunk)."""
+                  aus = []
+                  cur = []
+                  cur_vcl = False
+                  for nal in nals:
+                      k = 4 if nal[:4] == b"\x00\x00\x00\x01" else 3
+                      if len(nal) <= k + 1:
+                          continue
+                      t = nal[k] & 0x1F
+                      if t == 7:
+                          self.sps = nal
+                          continue
+                      if t == 8:
+                          self.pps = nal
+                          continue
+                      if t in (1, 5):
+                          first = bool(nal[k + 1] & 0x80)      # first_mb_in_slice == 0 -> new picture
+                          if first and cur_vcl:
+                              aus.append(cur)
+                              cur, cur_vcl = [], False
+                          cur.append((t, nal))
+                          cur_vcl = True
+                      elif t in (6, 9):
+                          if cur_vcl:
+                              aus.append(cur)
+                              cur, cur_vcl = [], False
+                          cur.append((t, nal))
+                      # other NAL types (2-4 partitions, 10+) are ignored
+                  if cur_vcl:
+                      aus.append(cur)
+                  for au in aus:
+                      types = {t for t, _ in au}
+                      key = 5 in types
+                      data = b"".join(n for _, n in au)
+                      if key and self.sps and self.pps:
+                          data = self.sps + self.pps + data
+                      msg = (b"\x01" if key else b"\x00") + data
+                      with self.lock:
+                          self.frames += 1
+                          self.bytes += len(data)
+                          self.last_frame = time.time()
+                          if key:
+                              self.gop = [msg]
+                              self.gop_bytes = len(msg)
+                          elif self.gop:
+                              if self.gop_bytes > 12_000_000:
+                                  self.gop = []
+                              else:
+                                  self.gop.append(msg)
+                                  self.gop_bytes += len(msg)
+                          clients = list(self.clients)
+                      for c in clients:
+                          c.offer(msg, key)
+
+              def add(self, c):
+                  with self.lock:
+                      self.clients.add(c)
+                      for m in self.gop:
+                          c.q.put(m)
+                      c.have_key = bool(self.gop)
+
+              def remove(self, c):
+                  with self.lock:
+                      self.clients.discard(c)
+
+              def idle_for(self):
+                  return time.time() - self.last_frame if self.last_frame else 1e9
+
+
+          hub = Hub()
+          sources = {"proc": None, "ctrl": None}
+          ctrl_lock = threading.Lock()
+
+
+          def feed(read, stop_check):
+              """read(timeout)->bytes|None(timeout)|b''(eof). Feeds the hub."""
+              buf = b""
+              while not stop_check():
+                  d = read(0.02)
+                  if d is None:                       # idle: flush the pending last NAL (static screen)
+                      if buf and len(buf) > 4:
+                          nals, rest = Hub.split(buf)
+                          if rest and b"\x00\x00\x01" in rest[:5]:
+                              hub.push_nals(nals + [rest])
+                              buf = b""
+                      continue
+                  if not d:
+                      return
+                  buf += d
+                  nals, buf = Hub.split(buf)
+                  hub.push_nals(nals)
+
+
+          # ---------------------------------------------------------------- scrcpy source
+          def start_scrcpy():
+              if not os.path.exists(SCRCPY_JAR):
+                  raise RuntimeError("scrcpy-server jar missing")
+              adb("push", SCRCPY_JAR, "/data/local/tmp/scrcpy-server.jar", timeout=60)
+              adb("forward", "--remove", f"tcp:{SCRCPY_PORT}", timeout=5)
+              cmd = [ADB, "shell",
+                     "CLASSPATH=/data/local/tmp/scrcpy-server.jar", "app_process", "/", "com.genymobile.scrcpy.Server",
+                     SCRCPY_VERSION, "log_level=info", "tunnel_forward=true", "audio=false", "control=true",
+                     "raw_stream=true", "cleanup=false", "stay_awake=false", "power_off_on_close=false",
+                     f"max_size={VIDEO_MAX}", f"video_bit_rate={VIDEO_BPS}", f"max_fps={VIDEO_FPS}",
+                     "video_codec=h264", "video_codec_options=i-frame-interval:int=1,profile:int=1,level:int=512"]
+              log("scrcpy cmd:", " ".join(cmd[1:]))
+              logf = open("/tmp/scrcpy.log", "ab", buffering=0)
+              proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT)
+              sources["proc"] = proc
+              adb("forward", f"tcp:{SCRCPY_PORT}", "localabstract:scrcpy", timeout=10)
+              deadline = time.time() + 25
+              vs = cs = None
+              while time.time() < deadline:
+                  if proc.poll() is not None:
+                      raise RuntimeError("scrcpy server exited rc=%s" % proc.returncode)
+                  try:
+                      vs = socket.create_connection(("127.0.0.1", SCRCPY_PORT), timeout=3)
+                      cs = socket.create_connection(("127.0.0.1", SCRCPY_PORT), timeout=3)
+                      vs.settimeout(2)
+                      first = vs.recv(65536)
+                      if first:
+                          return proc, vs, cs, first
+                  except (OSError, socket.timeout):
+                      pass
+                  for s in (vs, cs):
+                      try:
+                          s and s.close()
+                      except Exception:
+                          pass
+                  vs = cs = None
+                  time.sleep(0.4)
+              raise RuntimeError("no video from scrcpy within 25s")
+
+
+          def run_scrcpy_stream(proc, vs, cs, first):
+              log("scrcpy video connected")
+              with ctrl_lock:
+                  sources["ctrl"] = cs
+              cs.settimeout(None)
+
+              def drain():                       # device->client messages (clipboard) are not needed
+                  try:
+                      while cs.recv(4096):
+                          pass
+                  except Exception:
+                      pass
+              threading.Thread(target=drain, daemon=True).start()
+              hub.source, hub.err = "scrcpy", ""
+              q = [first]
+
+              def read(t):
+                  if q:
+                      return q.pop()
+                  r, _, _ = select.select([vs], [], [], t)
+                  if not r:
+                      return None
+                  return vs.recv(65536)
+              feed(read, lambda: proc.poll() is not None)
+              with ctrl_lock:
+                  sources["ctrl"] = None
+              for s in (vs, cs):
+                  try:
+                      s.close()
+                  except Exception:
+                      pass
+              try:
+                  proc.kill()
+              except Exception:
+                  pass
+
+
+          # ---------------------------------------------------------------- screenrecord source
+          def run_screenrecord_stream():
+              refresh_size()
+              w, h = dev["pw"] or 1080, dev["ph"] or 1920
+              s = VIDEO_MAX / max(w, h)
+              if s > 1:
+                  s = 1
+              sw, sh = max(16, round(w * s / 8) * 8), max(16, round(h * s / 8) * 8)
+              cmd = [ADB, "exec-out", "screenrecord", "--output-format=h264", f"--size={sw}x{sh}",
+                     f"--bit-rate={VIDEO_BPS}", "--time-limit=170", "-"]
+              log("screenrecord cmd:", " ".join(cmd[1:]))
+              proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+              sources["proc"] = proc
+              fd = proc.stdout.fileno()
+              hub.source, hub.err = "screenrecord", ""
+              got = [0]
+
+              def read(t):
+                  r, _, _ = select.select([fd], [], [], t)
+                  if not r:
+                      return None
+                  d = os.read(fd, 65536)
+                  got[0] += len(d)
+                  return d
+              feed(read, lambda: False)
+              err = proc.stderr.read(400).decode("utf-8", "replace") if proc.poll() is not None else ""
+              log("screenrecord ended, bytes=%d %s" % (got[0], err.strip()))
+              try:
+                  proc.kill()
+              except Exception:
+                  pass
+              return got[0]
+
+
+          def source_loop():
+              prefs = ["scrcpy", "screenrecord"] if SOURCE_PREF == "auto" else [SOURCE_PREF]
+              if SOURCE_PREF == "none":
+                  hub.err = "video disabled"
+                  return
+              bad = {}
+              while True:
+                  did = False
+                  for name in prefs:
+                      if bad.get(name, 0) >= 3:
+                          continue
+                      try:
+                          t0 = time.time()
+                          if name == "scrcpy":
+                              proc, vs, cs, first = start_scrcpy()
+                              run_scrcpy_stream(proc, vs, cs, first)
+                              ok = time.time() - t0 > 20
+                          else:
+                              ok = run_screenrecord_stream() > 2000
+                          if ok:
+                              bad[name] = 0
+                              did = True
+                              break
+                          bad[name] = bad.get(name, 0) + 1
+                          log(name, "ended quickly, failures:", bad[name])
+                      except Exception as e:
+                          bad[name] = bad.get(name, 0) + 1
+                          hub.err = "%s: %s" % (name, str(e)[:150])
+                          log(name, "failed:", e)
+                  if not did and all(bad.get(n, 0) >= 3 for n in prefs):
+                      hub.err = "H.264 sources failed, use polling mode"
+                      hub.source = "none"
+                      log("all H.264 sources failed, giving up (polling fallback stays available)")
+                      return
+                  time.sleep(1)
+
+
+          # ---------------------------------------------------------------- input
+          KEYCODES = {"back": 4, "home": 3, "recents": 187, "enter": 66, "del": 67, "power": 26, "up": 19, "down": 20,
+                      "vol_up": 24, "vol_down": 25}
+
+
+          def ctrl_send(data):
+              with ctrl_lock:
+                  s = sources["ctrl"]
+                  if not s:
+                      return False
+                  try:
+                      s.sendall(data)
+                      return True
+                  except Exception as e:
+                      log("control socket error:", e)
+                      sources["ctrl"] = None
+                      return False
+
+
+          def scrcpy_touch(action, fx, fy, vw, vh):
+              x = int(min(max(fx, 0.0), 1.0) * (vw - 1))
+              y = int(min(max(fy, 0.0), 1.0) * (vh - 1))
+              pressure = 0 if action == 1 else 0xFFFF
+              # type, action, pointerId(u64), x, y, w, h, pressure(u16), actionButton, buttons
+              return ctrl_send(struct.pack(">BBqiiHHHII", 2, action, -2, x, y, vw, vh, pressure, 0, 0 if action == 1 else 1))
+
+
+          def scrcpy_key(code):
+              ok = ctrl_send(struct.pack(">BBiii", 0, 0, code, 0, 0))
+              ok = ctrl_send(struct.pack(">BBiii", 0, 1, code, 0, 0)) and ok
+              return ok
+
+
+          def type_text(text):
+              if text.isascii() and ctrl_send(b"\x01" + struct.pack(">I", len(text.encode())) + text.encode()):
+                  return
+              if not text.isascii():
+                  if ctrl_send(b"\x01" + struct.pack(">I", len(text.encode())) + text.encode()):
+                      return
+                  raise RuntimeError("adb input text only supports ASCII")
+              enc = text.replace(" ", "%s").replace("\n", "%s")
+              adb("shell", "input", "text", sh_quote(enc))
+              if text.endswith("\n"):
+                  adb("shell", "input", "keyevent", "66")
+
+
+          APPS = {
+              "settings": ["am", "start", "-a", "android.settings.SETTINGS"],
+              "wifi": ["am", "start", "-a", "android.settings.WIFI_SETTINGS"],
+              "playstore": ["monkey", "-p", "com.android.vending", "-c", "android.intent.category.LAUNCHER", "1"],
+              "chrome": ["monkey", "-p", "com.android.chrome", "-c", "android.intent.category.LAUNCHER", "1"],
+              "apps": None,
+          }
+
+
+          def open_app(name, pkg=None):
+              if name == "apps":
+                  w, h = dev["pw"] or 1080, dev["ph"] or 1920
+                  adb("shell", "input", "keyevent", "3")
+                  time.sleep(0.3)
+                  adb("shell", "input", "swipe", str(w // 2), str(int(h * .8)), str(w // 2), str(int(h * .2)), "250")
+                  return "swipe"
+              if name == "pkg":
+                  pkg = "".join(ch for ch in (pkg or "") if ch.isalnum() or ch in "._")
+                  if not pkg:
+                      raise RuntimeError("bad package")
+                  cmd = ["monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"]
+              else:
+                  cmd = APPS[name]
+              out = adb("shell", *cmd, timeout=20)
+              log("open_app", name, out.strip()[:200].replace("\n", " | "))
+              return out.strip()[:200]
+
+
+          touch_state = {"down": None}
+
+
+          def px_phys(fx, fy):
+              if not dev["pw"]:
+                  refresh_size()
+              w, h = dev["pw"], dev["ph"]
+              if not w:
+                  raise RuntimeError("no screen size")
+              fx = min(max(float(fx), 0.0), 1.0)
+              fy = min(max(float(fy), 0.0), 1.0)
+              return str(min(w - 1, round(fx * w))), str(min(h - 1, round(fy * h)))
+
+
+          def adb_tap(fx, fy):
+              x, y = px_phys(fx, fy)
+              adb("shell", "input", "tap", x, y)
+
+
+          def adb_swipe(fx1, fy1, fx2, fy2, ms):
+              x1, y1 = px_phys(fx1, fy1)
+              x2, y2 = px_phys(fx2, fy2)
+              adb("shell", "input", "swipe", x1, y1, x2, y2, str(int(min(max(float(ms), 50), 3000))))
+
+
+          def do_key(name):
+              code = KEYCODES[name]
+              if not scrcpy_key(code):
+                  adb("shell", "input", "keyevent", str(code))
+
+
+          def handle_cmd(d):
+              """Handles one control message (from websocket or HTTP). Returns a small dict."""
+              t = d.get("t")
+              if t == "touch":
+                  a = int(d["a"])
+                  fx, fy = float(d["fx"]), float(d["fy"])
+                  vw, vh = int(d.get("w") or 0), int(d.get("h") or 0)
+                  if vw > 0 and vh > 0 and scrcpy_touch(a, fx, fy, vw, vh):
+                      return {"via": "scrcpy"}
+                  # adb fallback: synthesize tap / swipe on release
+                  if a == 0:
+                      touch_state["down"] = (fx, fy, time.time())
+                  elif a == 1 and touch_state["down"]:
+                      x0, y0, t0 = touch_state["down"]
+                      touch_state["down"] = None
+                      ms = (time.time() - t0) * 1000
+                      if abs(fx - x0) + abs(fy - y0) < 0.015:
+                          adb_tap(fx, fy)
+                      else:
+                          adb_swipe(x0, y0, fx, fy, max(100, min(ms, 1000)))
+                  return {"via": "adb"}
+              if t == "key":
+                  do_key(d["name"])
+              elif t == "text":
+                  type_text(str(d["text"]))
+              elif t == "app":
+                  return {"out": open_app(d["name"], d.get("pkg"))}
+              else:
+                  raise KeyError(t)
+              return {}
+
+
+          # ---------------------------------------------------------------- polling fallback (v5)
+          poll = {"jpg": b"", "seq": 0, "err": "idle", "mime": "image/jpeg", "last_req": 0.0, "running": False}
+          poll_lock = threading.Lock()
+
+
           def png_size(b):
               return int.from_bytes(b[16:20], "big"), int.from_bytes(b[20:24], "big")
 
+
           def capture_loop():
-              while True:
+              poll["running"] = True
+              log("polling capture started")
+              while time.time() - poll["last_req"] < 20:
                   t0 = time.time()
                   try:
                       png = adb("exec-out", "screencap", "-p", binary=True)
                       if len(png) < 100 or png[:4] != b"\x89PNG":
                           raise RuntimeError("screencap returned no image")
-                      w, h = png_size(png)
                       if Image:
                           im = Image.open(io.BytesIO(png)).convert("RGB")
                           if im.width > MAXW:
@@ -89,103 +553,172 @@ jobs:
                           data, mime = buf.getvalue(), "image/jpeg"
                       else:
                           data, mime = png, "image/png"
-                      with lock:
-                          state.update(jpg=data, mime=mime, w=w, h=h, err="", seq=state["seq"] + 1)
+                      with poll_lock:
+                          poll.update(jpg=data, mime=mime, err="", seq=poll["seq"] + 1)
                   except Exception as e:
-                      with lock:
-                          state["err"] = str(e)[:200]
+                      with poll_lock:
+                          poll["err"] = str(e)[:200]
                       time.sleep(1)
                   time.sleep(max(0.05, 0.25 - (time.time() - t0)))
+              poll["running"] = False
+              log("polling capture stopped (idle)")
 
-          def px(fx, fy):
-              with lock:
-                  w, h = state["w"], state["h"]
-              if not w or not h:
-                  raise RuntimeError("no screen yet")
-              fx = min(max(float(fx), 0.0), 1.0); fy = min(max(float(fy), 0.0), 1.0)
-              return str(min(w - 1, round(fx * w))), str(min(h - 1, round(fy * h)))
 
-          def sh_quote(s):
-              return "'" + s.replace("'", "'\\''") + "'"
+          def ensure_poll():
+              poll["last_req"] = time.time()
+              if not poll["running"]:
+                  poll["running"] = True
+                  threading.Thread(target=capture_loop, daemon=True).start()
 
-          def type_text(text):
-              if not text.isascii():
-                  raise RuntimeError("adb input text only supports ASCII")
-              enc = text.replace(" ", "%s").replace("\n", "%s")
-              adb("shell", "input", "text", sh_quote(enc))
-              if text.endswith("\n"):
-                  adb("shell", "input", "keyevent", "66")
 
-          KEYS = {"back": "4", "home": "3", "recents": "187", "enter": "66", "del": "67", "power": "26", "up": "19", "down": "20"}
+          # ---------------------------------------------------------------- websocket
+          WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
-          def act(path, d):
-              if path == "/api/tap":
-                  x, y = px(d["fx"], d["fy"]); adb("shell", "input", "tap", x, y)
-              elif path == "/api/swipe":
-                  x1, y1 = px(d["fx1"], d["fy1"]); x2, y2 = px(d["fx2"], d["fy2"])
-                  ms = str(int(min(max(float(d.get("ms", 200)), 50), 3000)))
-                  adb("shell", "input", "swipe", x1, y1, x2, y2, ms)
-              elif path == "/api/key":
-                  adb("shell", "input", "keyevent", KEYS[d["name"]])
-              elif path == "/api/text":
-                  type_text(str(d["text"]))
-              else:
-                  raise KeyError(path)
 
-          PAGE = r"""<!doctype html><html><head><meta charset=utf-8>
-          <meta name=viewport content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
-          <title>Cloud Phone</title><style>
-          html,body{margin:0;height:100%;background:#111;color:#ddd;font-family:sans-serif;overflow:hidden}
-          #wrap{display:flex;flex-direction:column;height:100%}
-          #scr{flex:1;min-height:0;display:flex;align-items:center;justify-content:center}
-          #img{max-width:100%;max-height:100%;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-user-drag:none}
-          #bar{display:flex;gap:6px;padding:6px;background:#222}
-          #bar button{flex:1;padding:12px 0;font-size:16px;border:0;border-radius:8px;background:#444;color:#fff}
-          #txt{display:flex;gap:6px;padding:0 6px 6px;background:#222}
-          #txt input{flex:1;min-width:0;padding:10px;font-size:16px;border-radius:8px;border:0}
-          #txt button{padding:10px 14px;font-size:16px;border:0;border-radius:8px;background:#2a6;color:#fff}
-          #st{position:absolute;top:2px;left:4px;font-size:11px;opacity:.7}
-          </style></head><body><div id=wrap><div id=scr><img id=img alt="" draggable=false></div>
-          <div id=bar><button data-k=back>&#9664;</button><button data-k=home>&#9679;</button><button data-k=recents>&#9632;</button><button data-k=del>&#9003;</button><button data-k=power>&#9211;</button></div>
-          <div id=txt><input id=in placeholder="Type text (ASCII)" autocomplete=off autocapitalize=off><button id=send>Send</button><button id=ent style="background:#357">Enter</button></div></div>
-          <div id=st></div>
-          <script>
-          const T=new URLSearchParams(location.search).get('t')||'';
-          const q='t='+encodeURIComponent(T);
-          const img=document.getElementById('img'),st=document.getElementById('st');
-          let last=0,busy=false;
-          async function loop(){
-            for(;;){
-              try{
-                const r=await fetch('frame?'+q+'&after='+last,{cache:'no-store'});
-                if(r.status==200){const b=await r.blob();const u=URL.createObjectURL(b);const o=img.src;img.src=u;if(o.startsWith('blob:'))URL.revokeObjectURL(o);last=+r.headers.get('X-Seq')||last;st.textContent='';}
-                else if(r.status==204){st.textContent=r.headers.get('X-Err')||'';await new Promise(s=>setTimeout(s,300));}
-                else if(r.status==401){st.textContent='unauthorized';await new Promise(s=>setTimeout(s,2000));}
-                else await new Promise(s=>setTimeout(s,1000));
-              }catch(e){st.textContent='reconnecting...';await new Promise(s=>setTimeout(s,1000));}
-            }
-          }
-          loop();
-          function post(p,d){return fetch(p+'?'+q,{method:'POST',body:JSON.stringify(d),headers:{'Content-Type':'application/json'}}).catch(()=>{});}
-          function frac(e){const r=img.getBoundingClientRect();return [Math.min(1,Math.max(0,(e.clientX-r.left)/r.width)),Math.min(1,Math.max(0,(e.clientY-r.top)/r.height)),r];}
-          let down=null;
-          img.addEventListener('pointerdown',e=>{e.preventDefault();img.setPointerCapture(e.pointerId);const [x,y]=frac(e);down={x,y,cx:e.clientX,cy:e.clientY,t:Date.now()};});
-          img.addEventListener('pointerup',e=>{if(!down)return;e.preventDefault();const [x,y]=frac(e);const dt=Date.now()-down.t;const dist=Math.hypot(e.clientX-down.cx,e.clientY-down.cy);
-            if(dist<12){ if(dt>500)post('api/swipe',{fx1:down.x,fy1:down.y,fx2:down.x,fy2:down.y,ms:dt}); else post('api/tap',{fx:down.x,fy:down.y}); }
-            else post('api/swipe',{fx1:down.x,fy1:down.y,fx2:x,fy2:y,ms:Math.min(Math.max(dt,100),1000)});
-            down=null;});
-          img.addEventListener('pointercancel',()=>{down=null;});
-          img.addEventListener('contextmenu',e=>e.preventDefault());
-          document.querySelectorAll('#bar button').forEach(b=>b.onclick=()=>post('api/key',{name:b.dataset.k}));
-          const inp=document.getElementById('in');
-          document.getElementById('send').onclick=()=>{if(inp.value){post('api/text',{text:inp.value});inp.value='';}};
-          document.getElementById('ent').onclick=()=>post('api/key',{name:'enter'});
-          inp.addEventListener('keydown',e=>{if(e.key==='Enter'){document.getElementById('send').click();}});
-          </script></body></html>"""
+          class WSClient:
+              def __init__(self, sock):
+                  self.sock = sock
+                  self.q = queue.Queue()
+                  self.have_key = False
+                  self.alive = True
+                  self.wlock = threading.Lock()
+
+              def offer(self, msg, key):
+                  if not self.alive:
+                      return
+                  if not self.have_key:
+                      if not key:
+                          return
+                      self.have_key = True
+                  if self.q.qsize() > 90:                # client is lagging: drop backlog, resume at next keyframe
+                      try:
+                          while True:
+                              self.q.get_nowait()
+                      except queue.Empty:
+                          pass
+                      self.have_key = False
+                      if not key:
+                          return
+                      self.have_key = True
+                  self.q.put(msg)
+
+              def send_frame(self, opcode, payload):
+                  n = len(payload)
+                  if n < 126:
+                      head = struct.pack(">BB", 0x80 | opcode, n)
+                  elif n < 65536:
+                      head = struct.pack(">BBH", 0x80 | opcode, 126, n)
+                  else:
+                      head = struct.pack(">BBQ", 0x80 | opcode, 127, n)
+                  with self.wlock:
+                      self.sock.sendall(head + payload)
+
+              def recv_exact(self, n):
+                  b = b""
+                  while len(b) < n:
+                      c = self.sock.recv(n - len(b))
+                      if not c:
+                          raise EOFError
+                      b += c
+                  return b
+
+              def recv_frame(self):
+                  b1, b2 = self.recv_exact(2)
+                  op = b1 & 0x0F
+                  n = b2 & 0x7F
+                  if n == 126:
+                      n = struct.unpack(">H", self.recv_exact(2))[0]
+                  elif n == 127:
+                      n = struct.unpack(">Q", self.recv_exact(8))[0]
+                  mask = self.recv_exact(4) if b2 & 0x80 else None
+                  data = self.recv_exact(n) if n else b""
+                  if mask:
+                      data = bytes(c ^ mask[i & 3] for i, c in enumerate(data)) if n < 4096 else bytes(
+                          a ^ b for a, b in zip(data, (mask * (n // 4 + 1))[:n]))
+                  return op, data
+
+              def sender(self):
+                  try:
+                      while self.alive:
+                          try:
+                              m = self.q.get(timeout=5)
+                          except queue.Empty:
+                              self.send_frame(0x9, b"")       # ping keeps tunnels from idling out
+                              continue
+                          self.send_frame(0x2, m)
+                  except Exception:
+                      pass
+                  self.alive = False
+
+
+          def run_ws(h):
+              key = h.headers.get("Sec-WebSocket-Key", "")
+              acc = base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
+              h.send_response(101, "Switching Protocols")
+              h.send_header("Upgrade", "websocket")
+              h.send_header("Connection", "Upgrade")
+              h.send_header("Sec-WebSocket-Accept", acc)
+              h.end_headers()
+              h.wfile.flush()
+              h.close_connection = True
+              sock = h.connection
+              sock.settimeout(None)
+              c = WSClient(sock)
+              log("ws client connected, clients=%d" % (len(hub.clients) + 1))
+              hello = {"t": "hello", "source": hub.source, "pw": dev["pw"], "ph": dev["ph"], "err": hub.err}
+              c.send_frame(0x1, json.dumps(hello).encode())
+              hub.add(c)
+              threading.Thread(target=c.sender, daemon=True).start()
+              try:
+                  while c.alive:
+                      op, data = c.recv_frame()
+                      if op == 0x8:
+                          break
+                      if op == 0x9:
+                          c.send_frame(0xA, data)
+                      elif op == 0x1:
+                          try:
+                              d = json.loads(data.decode("utf-8"))
+                              if d.get("t") == "ping":
+                                  c.send_frame(0x1, json.dumps({"t": "pong", "ts": d.get("ts"), "source": hub.source,
+                                                                "fps": round(hub.frames), "err": hub.err}).encode())
+                                  continue
+                              # run input in a worker so the socket keeps reading
+                              threading.Thread(target=safe_cmd, args=(d, c), daemon=True).start() \
+                                  if d.get("t") != "touch" else safe_cmd(d, c)
+                          except Exception as e:
+                              log("ws cmd error:", e)
+              except Exception:
+                  pass
+              c.alive = False
+              hub.remove(c)
+              log("ws client left")
+
+
+          def safe_cmd(d, c=None):
+              try:
+                  r = handle_cmd(d)
+                  if c and d.get("t") == "app":
+                      c.send_frame(0x1, json.dumps({"t": "info", "msg": "opened %s" % d.get("name"), "out": r.get("out", "")}).encode())
+              except Exception as e:
+                  log("cmd error:", d.get("t"), e)
+                  if c:
+                      try:
+                          c.send_frame(0x1, json.dumps({"t": "info", "msg": "error: %s" % str(e)[:100]}).encode())
+                      except Exception:
+                          pass
+
+
+          # ---------------------------------------------------------------- page
+          PAGE = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "page.html"), encoding="utf-8").read() \
+              if os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), "page.html")) else "@@PAGE@@"
+
 
           class H(BaseHTTPRequestHandler):
               protocol_version = "HTTP/1.1"
-              def log_message(self, *a): pass
+
+              def log_message(self, *a):
+                  pass
 
               def authed(self, qs):
                   if not TOKEN:
@@ -208,59 +741,286 @@ jobs:
                       self.wfile.write(body)
 
               def do_GET(self):
-                  u = urlparse(self.path); qs = parse_qs(u.query)
+                  u = urlparse(self.path)
+                  qs = parse_qs(u.query)
                   if u.path == "/health":
                       return self.send(200, b"ok")
                   if not self.authed(qs):
                       return self.send(401, b"unauthorized")
                   if u.path in ("/", "/index.html"):
                       return self.send(200, PAGE.encode(), "text/html; charset=utf-8")
+                  if u.path == "/ws":
+                      if self.headers.get("Upgrade", "").lower() != "websocket":
+                          return self.send(400, b"websocket expected")
+                      return run_ws(self)
+                  if u.path == "/api/status":
+                      lines = ""
+                      try:
+                          lines = open("/tmp/server.log", errors="replace").read()[-3000:]
+                      except Exception:
+                          pass
+                      st = {"source": hub.source, "err": hub.err, "frames": hub.frames, "bytes": hub.bytes,
+                            "idle": round(hub.idle_for(), 1), "clients": len(hub.clients),
+                            "control": bool(sources["ctrl"]), "screen": [dev["pw"], dev["ph"]], "log": lines}
+                      return self.send(200, json.dumps(st).encode(), "application/json")
                   if u.path == "/frame":
+                      ensure_poll()
                       after = int(qs.get("after", ["0"])[0] or 0)
                       deadline = time.time() + 8
                       while time.time() < deadline:
-                          with lock:
-                              seq, data, mime, err = state["seq"], state["jpg"], state["mime"], state["err"]
+                          with poll_lock:
+                              seq, data, mime, err = poll["seq"], poll["jpg"], poll["mime"], poll["err"]
                           if data and seq != after:
                               return self.send(200, data, mime, {"X-Seq": str(seq)})
-                          if err and not data:
+                          if err and err != "idle" and not data:
                               return self.send(204, b"", extra={"X-Err": err})
                           time.sleep(0.05)
                       return self.send(204, b"", extra={"X-Err": ""})
                   self.send(404, b"not found")
 
               def do_POST(self):
-                  u = urlparse(self.path); qs = parse_qs(u.query)
+                  u = urlparse(self.path)
+                  qs = parse_qs(u.query)
                   if not self.authed(qs):
                       return self.send(401, b"unauthorized")
                   try:
                       n = int(self.headers.get("Content-Length", "0"))
                       d = json.loads(self.rfile.read(n) or b"{}")
-                      act(u.path, d)
+                      p = u.path
+                      if p == "/api/tap":
+                          adb_tap(d["fx"], d["fy"])
+                      elif p == "/api/swipe":
+                          adb_swipe(d["fx1"], d["fy1"], d["fx2"], d["fy2"], d.get("ms", 200))
+                      elif p == "/api/key":
+                          adb("shell", "input", "keyevent", str(KEYCODES[d["name"]]))
+                      elif p == "/api/text":
+                          type_text(str(d["text"]))
+                      elif p == "/api/app":
+                          open_app(d["name"], d.get("pkg"))
+                      else:
+                          raise KeyError(p)
                       self.send(200, b'{"ok":true}', "application/json")
                   except Exception as e:
                       self.send(400, json.dumps({"ok": False, "error": str(e)[:200]}).encode(), "application/json")
 
+
+          class Server(ThreadingHTTPServer):
+              daemon_threads = True
+              allow_reuse_address = True
+
+
           if __name__ == "__main__":
               if not TOKEN:
-                  print("WARNING: PHONE_TOKEN not set, no auth", file=sys.stderr)
-              threading.Thread(target=capture_loop, daemon=True).start()
-              ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
+                  log("WARNING: PHONE_TOKEN not set, no auth")
+              log("phone_server v6 starting, port", PORT, "source pref", SOURCE_PREF)
+              refresh_size()
+              log("screen size", dev)
+              threading.Thread(target=source_loop, daemon=True).start()
+              Server(("0.0.0.0", PORT), H).serve_forever()
           PYSRV
+          cat > /tmp/page.html <<'PAGEHTML'
+          <!doctype html><html><head><meta charset=utf-8>
+          <meta name=viewport content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+          <title>Cloud Phone</title><style>
+          html,body{margin:0;height:100%;background:#111;color:#ddd;font-family:sans-serif;overflow:hidden;overscroll-behavior:none}
+          #wrap{display:flex;flex-direction:column;height:100%}
+          #scr{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;position:relative}
+          #cv,#img{max-width:100%;max-height:100%;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-user-drag:none;background:#000}
+          #img{display:none}
+          .row{display:flex;gap:6px;padding:5px 6px;background:#222}
+          .row button{flex:1;padding:11px 0;font-size:15px;border:0;border-radius:8px;background:#444;color:#fff}
+          .row.apps button{background:#335;font-size:13px;padding:9px 0}
+          #txt{display:flex;gap:6px;padding:0 6px 6px;background:#222}
+          #txt input{flex:1;min-width:0;padding:9px;font-size:16px;border-radius:8px;border:0}
+          #txt button{padding:9px 12px;font-size:15px;border:0;border-radius:8px;background:#2a6;color:#fff}
+          #st{position:absolute;top:2px;left:4px;font-size:11px;opacity:.75;pointer-events:none;text-shadow:0 0 3px #000;max-width:95%}
+          #mode{position:absolute;top:2px;right:4px;font-size:11px;padding:4px 8px;border:0;border-radius:6px;background:#0008;color:#fff}
+          </style></head><body><div id=wrap><div id=scr><canvas id=cv width=360 height=640></canvas><img id=img alt="" draggable=false>
+          <div id=st>starting...</div><button id=mode>...</button></div>
+          <div class=row><button data-k=back>&#9664;</button><button data-k=home>&#9679;</button><button data-k=recents>&#9632;</button><button data-k=del>&#9003;</button><button data-k=power>&#9211;</button></div>
+          <div class="row apps"><button data-a=settings>Settings</button><button data-a=playstore>Play Store</button><button data-a=apps>All apps</button><button data-a=wifi>Wi-Fi</button><button id=pkg>Open pkg</button></div>
+          <div id=txt><input id=in placeholder="Type text" autocomplete=off autocapitalize=off><button id=send>Send</button><button id=ent style="background:#357">Enter</button></div></div>
+          <script>
+          const T=new URLSearchParams(location.search).get('t')||'';
+          const q='t='+encodeURIComponent(T);
+          const cv=document.getElementById('cv'),ctx=cv.getContext('2d'),img=document.getElementById('img'),st=document.getElementById('st'),modeBtn=document.getElementById('mode');
+          let mode='h264'; // 'h264' | 'poll'
+          let ws=null,dec=null,cfgKey='',nFrames=0,gotFrame=false,decErrors=0,wsFails=0,fpsCount=0,fpsVal=0,srcName='',lastInfo='',timer=null;
+          let pending=null,tsCounter=0,activeEl=cv;
+          function status(){st.textContent=(mode==='h264'?'H.264 '+fpsVal+' fps '+(srcName?'('+srcName+')':''):'Images (fallback)')+(lastInfo?' | '+lastInfo:'');}
+          setInterval(()=>{fpsVal=fpsCount;fpsCount=0;status();},1000);
+          function setInfo(m){lastInfo=m;status();setTimeout(()=>{if(lastInfo===m){lastInfo='';status();}},4000);}
+
+          // ---------- H.264 / WebCodecs path
+          function nalTypes(u8){ // returns {sps:[off,len]|null,key:bool}
+            let key=false,sps=null;
+            for(let i=0;i+4<u8.length;i++){
+              if(u8[i]===0&&u8[i+1]===0&&(u8[i+2]===1||(u8[i+2]===0&&u8[i+3]===1))){
+                const h=u8[i+2]===1?i+3:i+4;const t=u8[h]&31;
+                if(t===7&&!sps)sps=h;
+                if(t===5)key=true;
+                i=h;
+              }
+            }
+            return {key,sps};
+          }
+          function openDecoder(codec){
+            if(dec){try{dec.close();}catch(e){}}
+            dec=new VideoDecoder({
+              output:f=>{ if(pending)pending.close(); pending=f; fpsCount++; if(!gotFrame){gotFrame=true;wsFails=0;decErrors=0;} requestAnimationFrame(draw);},
+              error:e=>{decErrors++;cfgKey='';console.log('decoder error',e);setInfo('decoder error: '+(e&&e.message||e));window.lastErr=String(e&&e.message||e);if(decErrors>=3)fallback('decoder errors');}
+            });
+            dec.configure({codec,optimizeForLatency:true});
+            cfgKey=codec;
+          }
+          function draw(){
+            const f=pending;if(!f)return;pending=null;
+            if(cv.width!==f.displayWidth||cv.height!==f.displayHeight){cv.width=f.displayWidth;cv.height=f.displayHeight;}
+            ctx.drawImage(f,0,0);f.close();
+          }
+          function onVideo(buf){
+            const u8=new Uint8Array(buf);const isKey=u8[0]===1;const data=u8.subarray(1);
+            if(isKey){
+              const n=nalTypes(data);
+              if(n.sps!==null){
+                const c='avc1.'+[1,2,3].map(k=>data[n.sps+k].toString(16).padStart(2,'0')).join('');
+                if(c!==cfgKey||!dec||dec.state==='closed')openDecoder(c);
+              }
+            }
+            if(!dec||dec.state!=='configured')return;
+            if(!isKey&&!nFrames)return;
+            try{
+              dec.decode(new EncodedVideoChunk({type:isKey?'key':'delta',timestamp:(tsCounter++)*16667,data}));
+              nFrames++;
+            }catch(e){console.log('decode throw',e);cfgKey='';}
+          }
+          function startH264(){
+            mode='h264';cv.style.display='';img.style.display='none';activeEl=cv;gotFrame=false;nFrames=0;status();
+            if(!('VideoDecoder' in window)||!('WebSocket' in window)){return fallback('WebCodecs not available in this WebView');}
+            const proto=location.protocol==='https:'?'wss:':'ws:';
+            ws=new WebSocket(proto+'//'+location.host+'/ws?'+q);ws.binaryType='arraybuffer';
+            const my=ws;
+            const watchdog=setTimeout(()=>{if(my===ws&&!gotFrame){try{my.close();}catch(e){}fallback('no video within 10s');}},10000);
+            ws.onmessage=ev=>{
+              if(typeof ev.data==='string'){
+                const m=JSON.parse(ev.data);
+                if(m.t==='hello'){srcName=m.source;if(m.source==='none'&&m.err){clearTimeout(watchdog);fallback('server: '+m.err);}}
+                else if(m.t==='info')setInfo(m.msg);
+                else if(m.t==='pong'){srcName=m.source;}
+                return;
+              }
+              onVideo(ev.data);
+            };
+            ws.onclose=()=>{clearTimeout(watchdog);if(my!==ws||mode!=='h264')return;
+              if(!gotFrame){wsFails++;if(wsFails>=3)return fallback('websocket failed');}
+              setTimeout(()=>{if(my===ws&&mode==='h264')startH264();},gotFrame?800:1500);status();};
+            ws.onerror=()=>{};
+            clearInterval(timer);timer=setInterval(()=>{if(ws&&ws.readyState===1)ws.send(JSON.stringify({t:'ping',ts:Date.now()}));},4000);
+          }
+          function stopH264(){const w=ws;ws=null;if(w){try{w.close();}catch(e){}}if(dec){try{dec.close();}catch(e){}dec=null;}cfgKey='';clearInterval(timer);}
+          function fallback(why){
+            console.log('fallback:',why);stopH264();setInfo(why);startPoll();
+          }
+
+          // ---------- polling fallback (v5)
+          let pollRun=0,last=0;
+          async function pollLoop(id){
+            while(pollRun===id){
+              try{
+                const r=await fetch('frame?'+q+'&after='+last,{cache:'no-store'});
+                if(pollRun!==id)return;
+                if(r.status===200){const b=await r.blob();const u=URL.createObjectURL(b);const o=img.src;img.src=u;if(o&&o.startsWith('blob:'))URL.revokeObjectURL(o);last=+r.headers.get('X-Seq')||last;fpsCount++;}
+                else if(r.status===204){await new Promise(s=>setTimeout(s,300));}
+                else if(r.status===401){status();await new Promise(s=>setTimeout(s,2000));}
+                else await new Promise(s=>setTimeout(s,1000));
+              }catch(e){await new Promise(s=>setTimeout(s,1000));}
+            }
+          }
+          function startPoll(){mode='poll';cv.style.display='none';img.style.display='';activeEl=img;pollRun++;last=0;pollLoop(pollRun);modeBtn.textContent='Try H.264';status();}
+          function stopPoll(){pollRun++;}
+          modeBtn.onclick=()=>{ if(mode==='h264'){stopH264();startPoll();} else {stopPoll();wsFails=0;decErrors=0;startH264();modeBtn.textContent='Use images';} };
+          modeBtn.textContent='Use images';
+
+          // ---------- input
+          function post(p,d){return fetch(p+'?'+q,{method:'POST',body:JSON.stringify(d),headers:{'Content-Type':'application/json'}}).catch(()=>{});}
+          function send(d,httpPath){
+            if(mode==='h264'&&ws&&ws.readyState===1)ws.send(JSON.stringify(d));
+            else if(httpPath)post(httpPath,d.http||d);
+          }
+          function frac(e){const r=activeEl.getBoundingClientRect();return [Math.min(1,Math.max(0,(e.clientX-r.left)/r.width)),Math.min(1,Math.max(0,(e.clientY-r.top)/r.height))];}
+          let down=null,lastMove=0;
+          function touchMsg(a,e){const [x,y]=frac(e);return {t:'touch',a,fx:x,fy:y,w:cv.width,h:cv.height};}
+          for(const el of [cv,img]){
+            el.addEventListener('pointerdown',e=>{e.preventDefault();el.setPointerCapture(e.pointerId);const [x,y]=frac(e);down={x,y,cx:e.clientX,cy:e.clientY,t:Date.now()};
+              if(mode==='h264')send(touchMsg(0,e));});
+            el.addEventListener('pointermove',e=>{if(!down||mode!=='h264')return;const n=performance.now();if(n-lastMove<16)return;lastMove=n;send(touchMsg(2,e));});
+            el.addEventListener('pointerup',e=>{if(!down)return;e.preventDefault();
+              if(mode==='h264'){send(touchMsg(1,e));}
+              else{const [x,y]=frac(e);const dt=Date.now()-down.t;const dist=Math.hypot(e.clientX-down.cx,e.clientY-down.cy);
+                if(dist<12){ if(dt>500)post('api/swipe',{fx1:down.x,fy1:down.y,fx2:down.x,fy2:down.y,ms:dt}); else post('api/tap',{fx:down.x,fy:down.y}); }
+                else post('api/swipe',{fx1:down.x,fy1:down.y,fx2:x,fy2:y,ms:Math.min(Math.max(dt,100),1000)});}
+              down=null;});
+            el.addEventListener('pointercancel',e=>{if(down&&mode==='h264')send(touchMsg(1,e));down=null;});
+            el.addEventListener('contextmenu',e=>e.preventDefault());
+          }
+          document.querySelectorAll('[data-k]').forEach(b=>b.onclick=()=>send({t:'key',name:b.dataset.k,http:{name:b.dataset.k}},'api/key'));
+          document.querySelectorAll('[data-a]').forEach(b=>b.onclick=()=>{setInfo('opening '+b.dataset.a+'...');send({t:'app',name:b.dataset.a,http:{name:b.dataset.a}},'api/app');});
+          document.getElementById('pkg').onclick=()=>{const p=prompt('Package name (e.g. com.android.chrome)');if(p)send({t:'app',name:'pkg',pkg:p,http:{name:'pkg',pkg:p}},'api/app');};
+          const inp=document.getElementById('in');
+          document.getElementById('send').onclick=()=>{if(inp.value){send({t:'text',text:inp.value,http:{text:inp.value}},'api/text');inp.value='';}};
+          document.getElementById('ent').onclick=()=>send({t:'key',name:'enter',http:{name:'enter'}},'api/key');
+          inp.addEventListener('keydown',e=>{if(e.key==='Enter')document.getElementById('send').click();});
+          const forced=new URLSearchParams(location.search).get('mode');
+          if(forced==='poll'){startPoll();}else startH264();
+          </script></body></html>
+          PAGEHTML
           cat > /tmp/run.sh <<'RUN'
           #!/bin/bash
-          set -x
+          # Runs inside the emulator-runner step after the emulator booted.
+          exec > >(tee -a /tmp/run.log) 2>&1
+          echo "run.sh started $(date)"
           adb devices
           adb wait-for-device
+          for i in $(seq 1 60); do [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = "1" ] && break; sleep 2; done
           adb shell input keyevent 82 || true
-          PHONE_TOKEN="$PHONE_PASS" PORT=8080 nohup python3 /tmp/phone_server.py > /tmp/server.log 2>&1 &
+          adb shell settings put global stay_on_while_plugged_in 7 || true
+          adb shell settings put system screen_off_timeout 2147483647 || true
+          {
+            echo "=== device diagnostics ==="
+            adb shell getprop ro.build.fingerprint
+            adb shell getprop ro.build.version.sdk
+            adb shell getprop ro.product.cpu.abi
+            adb shell pm list packages | grep -E "com.android.settings|com.android.vending|com.google.android.gms$|launcher" || true
+            adb shell pm list packages -d | head -20 || true
+            adb shell cmd package resolve-activity --brief -a android.settings.SETTINGS || true
+            adb shell cmd package resolve-activity --brief -p com.android.vending -c android.intent.category.LAUNCHER -a android.intent.action.MAIN || true
+            adb shell wm size
+          } > /tmp/diag.log 2>&1
+          cat /tmp/diag.log
+          # make sure Settings and Play Store are enabled (harmless if they already are)
+          adb shell pm enable com.android.settings || true
+          adb shell pm enable com.android.vending || true
+          ls -l /tmp/scrcpy-server.jar || echo "scrcpy-server.jar missing, screenrecord fallback will be used"
+          PHONE_TOKEN="$PHONE_PASS" PORT=8080 SCRCPY_JAR=/tmp/scrcpy-server.jar nohup python3 -u /tmp/phone_server.py > /tmp/server.log 2>&1 &
           for i in $(seq 1 30); do curl -sf http://localhost:8080/health >/dev/null && break; sleep 1; done
-          sleep 4
-          curl -s -o /tmp/frame.jpg -w "frame http %{http_code}\n" -G --data-urlencode "t=$PHONE_PASS" http://localhost:8080/frame || true
+          # wait up to 30s for H.264 frames
+          for i in $(seq 1 30); do
+            S=$(curl -s -G --data-urlencode "t=$PHONE_PASS" http://localhost:8080/api/status || true)
+            echo "$S" | grep -q '"frames": [1-9]' && break
+            sleep 1
+          done
+          echo "status: $(echo "$S" | head -c 300)"
           adb exec-out screencap -p > /tmp/shot.png || true
-          cat /tmp/server.log || true
+          cat /tmp/scrcpy.log 2>/dev/null | tail -20 || true
+          tail -n 30 /tmp/server.log || true
           bash /tmp/publish.sh ready
-          sleep $(( MINUTES * 60 ))
+          # keep alive; refresh logs and screenshot on the status branch every 3 minutes for diagnosis
+          END=$(( $(date +%s) + MINUTES * 60 ))
+          while [ "$(date +%s)" -lt "$END" ]; do
+            sleep 180
+            adb exec-out screencap -p > /tmp/shot.png 2>/dev/null || true
+            bash /tmp/publish.sh ready || true
+          done
           RUN
           chmod +x /tmp/publish.sh /tmp/run.sh
       - name: Enable KVM
@@ -268,12 +1028,16 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: Install tunnel and Pillow
+      - name: Install tunnel, Pillow and scrcpy-server
         run: |
           sudo apt-get update
           sudo apt-get install -y python3-pil
           curl -fsSL -o cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
           chmod +x cloudflared
+          # scrcpy-server 3.1 powers the H.264 stream. If this download fails the server falls back to adb screenrecord.
+          curl -fsSL -o /tmp/scrcpy-server.jar https://github.com/Genymobile/scrcpy/releases/download/v3.1/scrcpy-server-v3.1 || echo "scrcpy-server download failed"
+          ls -l /tmp/scrcpy-server.jar || true
+          sha256sum /tmp/scrcpy-server.jar || true
       - name: Start tunnel
         run: |
           nohup ./cloudflared tunnel --no-autoupdate --url http://localhost:8080 > /tmp/cf.log 2>&1 &
@@ -287,13 +1051,14 @@ jobs:
           test -n "$URL"
       - name: Publish booting status
         run: bash /tmp/publish.sh booting
-      - name: Run emulator
+      - name: Run emulator (Google Play image)
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
-          target: google_apis
+          target: google_apis_playstore
           arch: x86_64
           profile: pixel_5
+          ram-size: 3072M
           disable-animations: true
           emulator-options: -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect
           script: bash /tmp/run.sh
