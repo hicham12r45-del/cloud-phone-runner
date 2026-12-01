@@ -1,6 +1,3 @@
-# Cloud Phone runner
+# cloud-phone-runner
 
-Created by the Cloud Phone app.
-
-- `.github/workflows/phone.yml`: starts an Android emulator on GitHub Actions and streams it through a tunnel.
-- branch `phone-status`: holds status.json (tunnel URL for the running phone), rewritten on each run.
+Created by the Cloud Phone app. The workflow in .github/workflows/phone.yml starts an Android emulator and streams it through noVNC and a Cloudflare tunnel. The branch phone-status holds status.json with the stream URL.
