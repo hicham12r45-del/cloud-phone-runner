@@ -11,6 +11,14 @@ on:
       nonce:
         description: "Launch id from the app"
         required: true
+      android:
+        description: "Android version (API level)"
+        type: choice
+        default: "36"
+        options:
+          - "36"
+          - "35"
+          - "34"
 permissions:
   contents: write
 env:
@@ -49,7 +57,7 @@ jobs:
           PUB
           cat > /tmp/phone_server.py <<'PYSRV'
           #!/usr/bin/env python3
-          """Cloud Phone v6 web remote for an Android emulator/device.
+          """Cloud Phone v8 web remote for an Android emulator/device.
 
           Video : H.264 (scrcpy-server raw stream, else adb screenrecord) -> WebSocket -> WebCodecs in the browser.
           Input : scrcpy control socket (real touch down/move/up) when available, else `adb shell input`.
@@ -60,20 +68,31 @@ jobs:
           import subprocess, sys, threading, time
           from http.cookies import SimpleCookie
           from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-          from urllib.parse import urlparse, parse_qs
+          from urllib.parse import urlparse, parse_qs, quote, unquote
 
           ADB = os.environ.get("ADB", "adb")
           TOKEN = os.environ.get("PHONE_TOKEN", "")
           PORT = int(os.environ.get("PORT", "8080"))
           SCRCPY_JAR = os.environ.get("SCRCPY_JAR", "/tmp/scrcpy-server.jar")
-          SCRCPY_VERSION = os.environ.get("SCRCPY_VERSION", "3.1")
+          SCRCPY_VERSION = os.environ.get("SCRCPY_VERSION", "3.3.4")
           SCRCPY_PORT = int(os.environ.get("SCRCPY_PORT", "27183"))
-          VIDEO_MAX = int(os.environ.get("VIDEO_MAX", "960"))        # long side in px
-          VIDEO_BPS = int(os.environ.get("VIDEO_BPS", "4000000"))
-          VIDEO_FPS = int(os.environ.get("VIDEO_FPS", "30"))
+          # Quality levels (index 0..3). Auto mode moves between them; the user can also pin one.
+          # size = long side in px, bps = encoder bit rate, fps = max fps, gop = keyframe interval in seconds,
+          # cbr = constant bit rate mode (keeps a strict cap on weak links)
+          LEVELS = [
+              {"id": "min",  "name": "Min",    "size": 480,  "bps": 200_000,   "fps": 10, "gop": 2, "cbr": True,  "mw": 320, "jq": 35},
+              {"id": "low",  "name": "Low",    "size": 640,  "bps": 400_000,   "fps": 15, "gop": 2, "cbr": True,  "mw": 400, "jq": 45},
+              {"id": "med",  "name": "Medium", "size": 800,  "bps": 900_000,   "fps": 20, "gop": 1, "cbr": False, "mw": 540, "jq": 55},
+              {"id": "high", "name": "High",   "size": 1024, "bps": 2_500_000, "fps": 30, "gop": 1, "cbr": False, "mw": 720, "jq": 65},
+          ]
+          DEFAULT_LEVEL = int(os.environ.get("START_LEVEL", "1"))
+          cfg = {"level": DEFAULT_LEVEL, "auto": True, "variant": 0}
+          cfg_lock = threading.Lock()
+
+
+          def cur():
+              return LEVELS[cfg["level"]]
           SOURCE_PREF = os.environ.get("VIDEO_SOURCE", "auto")        # auto | scrcpy | screenrecord | none
-          MAXW = int(os.environ.get("MAXW", "540"))
-          QUALITY = int(os.environ.get("QUALITY", "55"))
           try:
               from PIL import Image
           except Exception:
@@ -126,6 +145,16 @@ jobs:
                   self.source = "none"
                   self.err = "starting"
                   self.size = (0, 0)
+                  self.restarting = False
+
+              def reset(self):
+                  with self.lock:
+                      self.gop = []
+                      self.gop_bytes = 0
+                      self.sps = self.pps = None
+                      clients = list(self.clients)
+                  for c in clients:
+                      c.need_key()
 
               @staticmethod
               def split(buf):
@@ -244,14 +273,21 @@ jobs:
           def start_scrcpy():
               if not os.path.exists(SCRCPY_JAR):
                   raise RuntimeError("scrcpy-server jar missing")
-              adb("push", SCRCPY_JAR, "/data/local/tmp/scrcpy-server.jar", timeout=60)
+              L = cur()
+              if not sources.get("pushed"):
+                  adb("push", SCRCPY_JAR, "/data/local/tmp/scrcpy-server.jar", timeout=60)
+                  sources["pushed"] = True
+              adb("shell", "pkill", "-f", "com.genymobile.scrcpy.Server", timeout=5)   # a leftover server would hold the socket
               adb("forward", "--remove", f"tcp:{SCRCPY_PORT}", timeout=5)
+              opts = f"i-frame-interval:int={L['gop']},profile:int=1,level:int=512"
+              if L["cbr"] and cfg["variant"] == 0:
+                  opts += ",bitrate-mode:int=2"        # CBR; variant 1 (retry) falls back to the v7 options
               cmd = [ADB, "shell",
                      "CLASSPATH=/data/local/tmp/scrcpy-server.jar", "app_process", "/", "com.genymobile.scrcpy.Server",
                      SCRCPY_VERSION, "log_level=info", "tunnel_forward=true", "audio=false", "control=true",
                      "raw_stream=true", "cleanup=false", "stay_awake=false", "power_off_on_close=false",
-                     f"max_size={VIDEO_MAX}", f"video_bit_rate={VIDEO_BPS}", f"max_fps={VIDEO_FPS}",
-                     "video_codec=h264", "video_codec_options=i-frame-interval:int=1,profile:int=1,level:int=512"]
+                     f"max_size={L['size']}", f"video_bit_rate={L['bps']}", f"max_fps={L['fps']}",
+                     "video_codec=h264", "video_codec_options=" + opts]
               log("scrcpy cmd:", " ".join(cmd[1:]))
               logf = open("/tmp/scrcpy.log", "ab", buffering=0)
               proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT)
@@ -322,12 +358,13 @@ jobs:
           def run_screenrecord_stream():
               refresh_size()
               w, h = dev["pw"] or 1080, dev["ph"] or 1920
-              s = VIDEO_MAX / max(w, h)
+              L = cur()
+              s = L["size"] / max(w, h)
               if s > 1:
                   s = 1
               sw, sh = max(16, round(w * s / 8) * 8), max(16, round(h * s / 8) * 8)
               cmd = [ADB, "exec-out", "screenrecord", "--output-format=h264", f"--size={sw}x{sh}",
-                     f"--bit-rate={VIDEO_BPS}", "--time-limit=170", "-"]
+                     f"--bit-rate={L['bps']}", "--time-limit=170", "-"]
               log("screenrecord cmd:", " ".join(cmd[1:]))
               proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
               sources["proc"] = proc
@@ -365,9 +402,14 @@ jobs:
                           continue
                       try:
                           t0 = time.time()
+                          hub.restarting = False
                           if name == "scrcpy":
                               proc, vs, cs, first = start_scrcpy()
+                              hub.reset()
                               run_scrcpy_stream(proc, vs, cs, first)
+                              if hub.restarting:           # intentional restart (quality change), not a failure
+                                  did = True
+                                  break
                               ok = time.time() - t0 > 20
                           else:
                               ok = run_screenrecord_stream() > 2000
@@ -376,6 +418,8 @@ jobs:
                               did = True
                               break
                           bad[name] = bad.get(name, 0) + 1
+                          if name == "scrcpy" and cfg["variant"] == 0:
+                              cfg["variant"] = 1           # retry with the plain v7 codec options
                           log(name, "ended quickly, failures:", bad[name])
                       except Exception as e:
                           bad[name] = bad.get(name, 0) + 1
@@ -386,7 +430,50 @@ jobs:
                       hub.source = "none"
                       log("all H.264 sources failed, giving up (polling fallback stays available)")
                       return
-                  time.sleep(1)
+                  time.sleep(0.2 if hub.restarting else 1)
+
+
+          def set_level(idx, why=""):
+              """Switch quality: restarts the video source with the new parameters (a few seconds)."""
+              idx = max(0, min(len(LEVELS) - 1, int(idx)))
+              with cfg_lock:
+                  if idx == cfg["level"]:
+                      return False
+                  old = cfg["level"]
+                  cfg["level"] = idx
+              log("quality %s -> %s (%s)" % (LEVELS[old]["id"], LEVELS[idx]["id"], why))
+              poll_apply()
+              hub.restarting = True
+              hub.reset()
+              broadcast({"t": "restart", "level": LEVELS[idx]["id"]})
+              kill_source()
+              return True
+
+
+          def kill_source():
+              cs = sources.get("ctrl")
+              try:
+                  cs and cs.close()
+              except Exception:
+                  pass
+              p = sources.get("proc")
+              try:
+                  p and p.kill()
+              except Exception:
+                  pass
+
+
+          def broadcast(d):
+              for c in list(hub.clients):
+                  try:
+                      c.send_frame(0x1, json.dumps(d).encode())
+                  except Exception:
+                      pass
+
+
+          def poll_apply():
+              L = cur()
+              poll["maxw"], poll["q"] = L["mw"], L["jq"]
 
 
           # ---------------------------------------------------------------- input
@@ -409,6 +496,8 @@ jobs:
 
 
           def scrcpy_touch(action, fx, fy, vw, vh):
+              if not vw or not vh:
+                  return False
               x = int(min(max(fx, 0.0), 1.0) * (vw - 1))
               y = int(min(max(fy, 0.0), 1.0) * (vh - 1))
               pressure = 0 if action == 1 else 0xFFFF
@@ -527,7 +616,8 @@ jobs:
 
 
           # ---------------------------------------------------------------- polling fallback (v5)
-          poll = {"jpg": b"", "seq": 0, "err": "idle", "mime": "image/jpeg", "last_req": 0.0, "running": False}
+          poll = {"jpg": b"", "seq": 0, "err": "idle", "mime": "image/jpeg", "last_req": 0.0, "running": False,
+                  "maxw": LEVELS[DEFAULT_LEVEL]["mw"], "q": LEVELS[DEFAULT_LEVEL]["jq"]}
           poll_lock = threading.Lock()
 
 
@@ -546,10 +636,11 @@ jobs:
                           raise RuntimeError("screencap returned no image")
                       if Image:
                           im = Image.open(io.BytesIO(png)).convert("RGB")
-                          if im.width > MAXW:
-                              im = im.resize((MAXW, max(1, round(im.height * MAXW / im.width))))
+                          mw = poll["maxw"]
+                          if im.width > mw:
+                              im = im.resize((mw, max(1, round(im.height * mw / im.width))))
                           buf = io.BytesIO()
-                          im.save(buf, "JPEG", quality=QUALITY)
+                          im.save(buf, "JPEG", quality=poll["q"])
                           data, mime = buf.getvalue(), "image/jpeg"
                       else:
                           data, mime = png, "image/png"
@@ -576,31 +667,76 @@ jobs:
 
 
           class WSClient:
+              MAX_AGE = 1.0          # seconds a frame may wait in the send queue before we skip ahead to the next keyframe
+
               def __init__(self, sock):
                   self.sock = sock
-                  self.q = queue.Queue()
+                  self.cv = threading.Condition()
+                  self.q = collections.deque()        # (t_enqueued, is_key, data)
                   self.have_key = False
                   self.alive = True
                   self.wlock = threading.Lock()
+                  self.seq = 0
+                  self.sent = collections.OrderedDict()   # seq -> t_enqueued
+                  self.drops = 0
+                  self.last_ack = 0.0
+                  self.lag = None                     # smoothed seconds from enqueue to ack received
+                  self.lags = collections.deque()     # (t, lag) for the baseline (min) estimate
+                  self.stats_bytes = 0
+                  self.rx_info = {}
+
+              def need_key(self):
+                  with self.cv:
+                      self.q.clear()
+                      self.have_key = False
 
               def offer(self, msg, key):
                   if not self.alive:
                       return
-                  if not self.have_key:
-                      if not key:
-                          return
-                      self.have_key = True
-                  if self.q.qsize() > 90:                # client is lagging: drop backlog, resume at next keyframe
-                      try:
-                          while True:
-                              self.q.get_nowait()
-                      except queue.Empty:
-                          pass
-                      self.have_key = False
-                      if not key:
-                          return
-                      self.have_key = True
-                  self.q.put(msg)
+                  now = time.time()
+                  with self.cv:
+                      if not self.have_key:
+                          if not key:
+                              return
+                          self.have_key = True
+                      elif self.q and now - self.q[0][0] > self.MAX_AGE:
+                          # client is lagging: drop the stale backlog, resume at the next keyframe (low latency over completeness)
+                          self.q.clear()
+                          self.drops += 1
+                          self.have_key = False
+                          if not key:
+                              return
+                          self.have_key = True
+                      self.q.append((now, key, msg))
+                      self.cv.notify()
+
+              def preload(self, msgs):
+                  with self.cv:
+                      now = time.time()
+                      for m in msgs:
+                          self.q.append((now, m[0] == 1, m))
+                      self.have_key = bool(msgs)
+                      self.cv.notify()
+
+              def on_ack(self, seq):
+                  now = time.time()
+                  t0 = self.sent.get(seq)
+                  if t0 is None:
+                      return
+                  for k in [k for k in self.sent if k <= seq]:
+                      del self.sent[k]
+                  lag = now - t0
+                  self.lag = lag if self.lag is None else 0.6 * self.lag + 0.4 * lag
+                  self.lags.append((now, lag))
+                  while self.lags and now - self.lags[0][0] > 30:
+                      self.lags.popleft()
+                  self.last_ack = now
+
+              def qdelay(self):
+                  """Extra delay beyond the best recently seen (about the network path RTT + one frame)."""
+                  if self.lag is None or not self.lags or time.time() - self.last_ack > 3:
+                      return None
+                  return max(0.0, self.lag - min(l for _, l in self.lags))
 
               def send_frame(self, opcode, payload):
                   n = len(payload)
@@ -640,15 +776,26 @@ jobs:
               def sender(self):
                   try:
                       while self.alive:
-                          try:
-                              m = self.q.get(timeout=5)
-                          except queue.Empty:
+                          with self.cv:
+                              if not self.q:
+                                  self.cv.wait(5)
+                              item = self.q.popleft() if self.q else None
+                          if item is None:
                               self.send_frame(0x9, b"")       # ping keeps tunnels from idling out
                               continue
-                          self.send_frame(0x2, m)
+                          t_enq, key, m = item
+                          self.seq += 1
+                          self.sent[self.seq] = t_enq
+                          if len(self.sent) > 2000:
+                              self.sent.popitem(last=False)
+                          self.stats_bytes += len(m)
+                          # message: flag(1) seq(4) payload ; m[0] is the key flag, m[1:] the H.264 access unit
+                          self.send_frame(0x2, m[:1] + struct.pack(">I", self.seq) + m[1:])
                   except Exception:
                       pass
                   self.alive = False
+                  with self.cv:
+                      self.cv.notify_all()
 
 
           def run_ws(h):
@@ -663,11 +810,19 @@ jobs:
               h.close_connection = True
               sock = h.connection
               sock.settimeout(None)
+              try:
+                  sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+              except Exception:
+                  pass
               c = WSClient(sock)
               log("ws client connected, clients=%d" % (len(hub.clients) + 1))
-              hello = {"t": "hello", "source": hub.source, "pw": dev["pw"], "ph": dev["ph"], "err": hub.err}
+              hello = {"t": "hello", "source": hub.source, "pw": dev["pw"], "ph": dev["ph"], "err": hub.err, "v": 8}
+              hello.update(status_dict())
               c.send_frame(0x1, json.dumps(hello).encode())
-              hub.add(c)
+              with hub.lock:
+                  gop = list(hub.gop)
+                  hub.clients.add(c)
+              c.preload(gop)
               threading.Thread(target=c.sender, daemon=True).start()
               try:
                   while c.alive:
@@ -676,23 +831,116 @@ jobs:
                           break
                       if op == 0x9:
                           c.send_frame(0xA, data)
+                      elif op == 0x2:
+                          # binary touch: action u8, fx u16, fy u16, w u16, h u16  (9 bytes instead of ~90 of JSON)
+                          if len(data) == 9:
+                              a, fx, fy, w, hh = struct.unpack(">BHHHH", data)
+                              if a in (0, 1, 2):
+                                  handle_cmd({"t": "touch", "a": a, "fx": fx / 65535, "fy": fy / 65535, "w": w, "h": hh})
                       elif op == 0x1:
                           try:
                               d = json.loads(data.decode("utf-8"))
-                              if d.get("t") == "ping":
+                              t = d.get("t")
+                              if t == "ping":
                                   c.send_frame(0x1, json.dumps({"t": "pong", "ts": d.get("ts"), "source": hub.source,
-                                                                "fps": round(hub.frames), "err": hub.err}).encode())
-                                  continue
-                              # run input in a worker so the socket keeps reading
-                              threading.Thread(target=safe_cmd, args=(d, c), daemon=True).start() \
-                                  if d.get("t") != "touch" else safe_cmd(d, c)
+                                                                "err": hub.err}).encode())
+                              elif t == "ack":
+                                  c.on_ack(int(d.get("s", 0)))
+                                  c.rx_info = d
+                              elif t == "preset":
+                                  apply_preset(str(d.get("v", "auto")))
+                              elif t == "touch":
+                                  safe_cmd(d, c)
+                              else:
+                                  threading.Thread(target=safe_cmd, args=(d, c), daemon=True).start()
                           except Exception as e:
                               log("ws cmd error:", e)
               except Exception:
                   pass
               c.alive = False
+              with c.cv:
+                  c.cv.notify_all()
               hub.remove(c)
               log("ws client left")
+
+
+          # ---------------------------------------------------------------- quality control
+          adapt = {"last_change": 0.0, "last_up": 0.0, "up_wait": 45.0, "good_since": time.time(), "bad_ticks": 0,
+                   "last_drops": 0, "qd": None, "sent_bytes": 0, "kbps": 0.0, "t": time.time()}
+
+
+          def apply_preset(v):
+              if v == "auto":
+                  with cfg_lock:
+                      cfg["auto"] = True
+                  adapt.update(last_change=time.time(), good_since=time.time(), bad_ticks=0)
+                  log("preset: auto (level now %s)" % cur()["id"])
+              else:
+                  ids = [L["id"] for L in LEVELS]
+                  if v not in ids:
+                      return
+                  with cfg_lock:
+                      cfg["auto"] = False
+                  set_level(ids.index(v), "manual")
+              broadcast(dict(t="stats", **status_dict()))
+
+
+          def status_dict():
+              L = cur()
+              qd = adapt["qd"]
+              return {"level": L["id"], "auto": cfg["auto"], "cap": {"size": L["size"], "kbps": L["bps"] // 1000, "fps": L["fps"]},
+                      "qd": None if qd is None else round(qd * 1000), "sent_kbps": round(adapt["kbps"])}
+
+
+          def adapt_loop():
+              """Once a second: look at how far behind the clients are (ack based) and step quality down or up."""
+              while True:
+                  time.sleep(1)
+                  try:
+                      now = time.time()
+                      cl = list(hub.clients)
+                      dt = max(0.2, now - adapt["t"])
+                      adapt["t"] = now
+                      tot = sum(c.stats_bytes for c in cl)
+                      adapt["kbps"] = max(0.0, (tot - adapt["sent_bytes"]) * 8 / 1000 / dt) if tot >= adapt["sent_bytes"] else 0.0
+                      adapt["sent_bytes"] = tot
+                      qds = [q for q in (c.qdelay() for c in cl) if q is not None]
+                      drops = sum(c.drops for c in cl)
+                      dropped = drops > adapt["last_drops"]
+                      adapt["last_drops"] = drops
+                      adapt["qd"] = max(qds) if qds else None
+                      for c in cl:
+                          try:
+                              c.send_frame(0x1, json.dumps(dict(t="stats", **status_dict())).encode())
+                          except Exception:
+                              pass
+                      if not cfg["auto"] or hub.restarting or now - adapt["last_change"] < 5:
+                          continue
+                      qd = adapt["qd"]
+                      bad = dropped or (qd is not None and qd > 0.7)
+                      if bad:
+                          adapt["bad_ticks"] += 1
+                          adapt["good_since"] = now
+                          if adapt["bad_ticks"] >= 2 or (qd or 0) > 2.0 or dropped:
+                              adapt["bad_ticks"] = 0
+                              if cfg["level"] > 0:
+                                  if now - adapt["last_up"] < 45:      # the upgrade did not hold: wait longer before trying again
+                                      adapt["up_wait"] = min(adapt["up_wait"] * 2, 600)
+                                  adapt["last_change"] = now
+                                  set_level(cfg["level"] - 1, "auto down, qdelay=%s dropped=%s" % (qd, dropped))
+                          continue
+                      adapt["bad_ticks"] = 0
+                      if qd is None:
+                          continue
+                      if qd > 0.25:
+                          adapt["good_since"] = now
+                      elif now - adapt["good_since"] >= adapt["up_wait"] and cfg["level"] < len(LEVELS) - 1:
+                          adapt["last_change"] = adapt["last_up"] = adapt["good_since"] = now
+                          set_level(cfg["level"] + 1, "auto up after %ds stable" % adapt["up_wait"])
+                      elif now - adapt["good_since"] >= 120:
+                          adapt["up_wait"] = 45.0
+                  except Exception as e:
+                      log("adapt error:", e)
 
 
           def safe_cmd(d, c=None):
@@ -726,7 +974,7 @@ jobs:
                   cands = [qs.get("t", [""])[0]]
                   c = SimpleCookie(self.headers.get("Cookie", ""))
                   if "pt" in c:
-                      cands.append(c["pt"].value)
+                      cands.append(unquote(c["pt"].value))
                   return any(hmac.compare_digest(x.encode(), TOKEN.encode()) for x in cands if x)
 
               def send(self, code, body=b"", ctype="text/plain", extra=None):
@@ -748,7 +996,19 @@ jobs:
                   if not self.authed(qs):
                       return self.send(401, b"unauthorized")
                   if u.path in ("/", "/index.html"):
-                      return self.send(200, PAGE.encode(), "text/html; charset=utf-8")
+                      body = PAGE.encode()
+                      extra = {}
+                      if TOKEN and qs.get("t"):
+                          # remember the password in a cookie so the page can drop ?t= from the address bar and still reload
+                          ck = "pt=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=43200" % quote(TOKEN, safe="")
+                          if "https" in (self.headers.get("X-Forwarded-Proto", "") + self.headers.get("Cf-Visitor", "")):
+                              ck += "; Secure"
+                          extra["Set-Cookie"] = ck
+                      if "gzip" in self.headers.get("Accept-Encoding", ""):
+                          import gzip
+                          extra["Content-Encoding"] = "gzip"
+                          return self.send(200, gzip.compress(body, 6), "text/html; charset=utf-8", extra)
+                      return self.send(200, body, "text/html; charset=utf-8", extra)
                   if u.path == "/ws":
                       if self.headers.get("Upgrade", "").lower() != "websocket":
                           return self.send(400, b"websocket expected")
@@ -761,7 +1021,7 @@ jobs:
                           pass
                       st = {"source": hub.source, "err": hub.err, "frames": hub.frames, "bytes": hub.bytes,
                             "idle": round(hub.idle_for(), 1), "clients": len(hub.clients),
-                            "control": bool(sources["ctrl"]), "screen": [dev["pw"], dev["ph"]], "log": lines}
+                            "control": bool(sources["ctrl"]), "level": cur()["id"], "auto": cfg["auto"], "qdelay": adapt["qd"], "screen": [dev["pw"], dev["ph"]], "log": lines}
                       return self.send(200, json.dumps(st).encode(), "application/json")
                   if u.path == "/frame":
                       ensure_poll()
@@ -791,6 +1051,8 @@ jobs:
                           adb_tap(d["fx"], d["fy"])
                       elif p == "/api/swipe":
                           adb_swipe(d["fx1"], d["fy1"], d["fx2"], d["fy2"], d.get("ms", 200))
+                      elif p == "/api/preset":
+                          apply_preset(str(d.get("v", "auto")))
                       elif p == "/api/key":
                           adb("shell", "input", "keyevent", str(KEYCODES[d["name"]]))
                       elif p == "/api/text":
@@ -812,10 +1074,11 @@ jobs:
           if __name__ == "__main__":
               if not TOKEN:
                   log("WARNING: PHONE_TOKEN not set, no auth")
-              log("phone_server v6 starting, port", PORT, "source pref", SOURCE_PREF)
+              log("phone_server v8 starting, port", PORT, "source pref", SOURCE_PREF)
               refresh_size()
               log("screen size", dev)
               threading.Thread(target=source_loop, daemon=True).start()
+              threading.Thread(target=adapt_loop, daemon=True).start()
               Server(("0.0.0.0", PORT), H).serve_forever()
           PYSRV
           cat > /tmp/page.html <<'PAGEHTML'
@@ -835,21 +1098,51 @@ jobs:
           #txt input{flex:1;min-width:0;padding:9px;font-size:16px;border-radius:8px;border:0}
           #txt button{padding:9px 12px;font-size:15px;border:0;border-radius:8px;background:#2a6;color:#fff}
           #st{position:absolute;top:2px;left:4px;font-size:11px;opacity:.75;pointer-events:none;text-shadow:0 0 3px #000;max-width:95%}
+          .row.q button{padding:7px 0;font-size:13px;background:#333}
+          .row.q button.on{background:#2a6}
+          .row.q button.ac{outline:2px solid #fc3}
+          #st{white-space:pre-line}
           #mode{position:absolute;top:2px;right:4px;font-size:11px;padding:4px 8px;border:0;border-radius:6px;background:#0008;color:#fff}
           </style></head><body><div id=wrap><div id=scr><canvas id=cv width=360 height=640></canvas><img id=img alt="" draggable=false>
           <div id=st>starting...</div><button id=mode>...</button></div>
+          <div class="row q" id=qrow><button data-p=auto>Auto</button><button data-p=min>Min</button><button data-p=low>Low</button><button data-p=med>Medium</button><button data-p=high>High</button><button id=statbtn style="flex:.7">Stats</button></div>
           <div class=row><button data-k=back>&#9664;</button><button data-k=home>&#9679;</button><button data-k=recents>&#9632;</button><button data-k=del>&#9003;</button><button data-k=power>&#9211;</button></div>
           <div class="row apps"><button data-a=settings>Settings</button><button data-a=playstore>Play Store</button><button data-a=apps>All apps</button><button data-a=wifi>Wi-Fi</button><button id=pkg>Open pkg</button></div>
           <div id=txt><input id=in placeholder="Type text" autocomplete=off autocapitalize=off><button id=send>Send</button><button id=ent style="background:#357">Enter</button></div></div>
           <script>
-          const T=new URLSearchParams(location.search).get('t')||'';
+          // password: taken from ?t=, kept in sessionStorage, then removed from the address bar
+          let T=new URLSearchParams(location.search).get('t')||'';
+          try{if(T)sessionStorage.setItem('cp_t',T);else T=sessionStorage.getItem('cp_t')||'';}catch(e){}
+          if(location.search){try{history.replaceState(null,'',location.pathname+location.hash);}catch(e){}}
           const q='t='+encodeURIComponent(T);
           const cv=document.getElementById('cv'),ctx=cv.getContext('2d'),img=document.getElementById('img'),st=document.getElementById('st'),modeBtn=document.getElementById('mode');
           let mode='h264'; // 'h264' | 'poll'
           let ws=null,dec=null,cfgKey='',nFrames=0,gotFrame=false,decErrors=0,wsFails=0,fpsCount=0,fpsVal=0,srcName='',lastInfo='',timer=null;
           let pending=null,tsCounter=0,activeEl=cv;
-          function status(){st.textContent=(mode==='h264'?'H.264 '+fpsVal+' fps '+(srcName?'('+srcName+')':''):'Images (fallback)')+(lastInfo?' | '+lastInfo:'');}
-          setInterval(()=>{fpsVal=fpsCount;fpsCount=0;status();},1000);
+          let lastSeq=0,ackedSeq=0,rxBytes=0,rxWin=0,kbps=0,skipToKey=false,dropped=0,srv={level:'',auto:true,qd:null,cap:null},showStats=true,needReset=false;
+          const PRESET_KEY='cp_preset';
+          function status(){
+            let t='';
+            if(showStats){
+              if(mode==='h264'){
+                t='H.264 '+fpsVal+' fps | '+kbps+' kbps | '+cv.width+'x'+cv.height;
+                if(srv.level)t+=' | '+(srv.auto?'auto:':'')+srv.level;
+                if(srv.qd!=null)t+=' | lag +'+srv.qd+' ms';
+                if(dropped)t+=' | skipped '+dropped;
+              }else t='Images (fallback) '+fpsVal+' fps';
+            }
+            if(lastInfo)t+=(t?'\n':'')+lastInfo;
+            st.textContent=t;
+            document.querySelectorAll('[data-p]').forEach(b=>{const p=b.dataset.p;b.classList.toggle('on',p==='auto'?srv.auto:(!srv.auto&&p===srv.level));b.classList.toggle('ac',srv.auto&&p===srv.level);});
+          }
+          setInterval(()=>{fpsVal=fpsCount;fpsCount=0;kbps=Math.round((rxBytes-rxWin)*8/1000);rxWin=rxBytes;status();},1000);
+          setInterval(()=>{if(ws&&ws.readyState===1&&lastSeq!==ackedSeq){ackedSeq=lastSeq;ws.send(JSON.stringify({t:'ack',s:lastSeq,q:dec?dec.decodeQueueSize:0}));}},250);
+          document.getElementById('statbtn').onclick=()=>{showStats=!showStats;status();};
+          document.querySelectorAll('[data-p]').forEach(b=>b.onclick=()=>{
+            const p=b.dataset.p;try{localStorage.setItem(PRESET_KEY,p);}catch(e){}
+            if(mode==='h264'&&ws&&ws.readyState===1){ws.send(JSON.stringify({t:'preset',v:p}));setInfo('quality: '+p);}
+            else if(mode!=='h264'){fetch('api/preset?'+q,{method:'POST',body:JSON.stringify({v:p}),headers:{'Content-Type':'application/json'}}).catch(()=>{});}
+          });
           function setInfo(m){lastInfo=m;status();setTimeout(()=>{if(lastInfo===m){lastInfo='';status();}},4000);}
 
           // ---------- H.264 / WebCodecs path
@@ -880,23 +1173,29 @@ jobs:
             ctx.drawImage(f,0,0);f.close();
           }
           function onVideo(buf){
-            const u8=new Uint8Array(buf);const isKey=u8[0]===1;const data=u8.subarray(1);
+            const u8=new Uint8Array(buf);const isKey=u8[0]===1;
+            lastSeq=((u8[1]<<24)|(u8[2]<<16)|(u8[3]<<8)|u8[4])>>>0;rxBytes+=u8.length;
+            const data=u8.subarray(5);
             if(isKey){
               const n=nalTypes(data);
               if(n.sps!==null){
                 const c='avc1.'+[1,2,3].map(k=>data[n.sps+k].toString(16).padStart(2,'0')).join('');
-                if(c!==cfgKey||!dec||dec.state==='closed')openDecoder(c);
+                if(c!==cfgKey||!dec||dec.state==='closed'||needReset)openDecoder(c);
+                needReset=false;
               }
+              skipToKey=false;
             }
             if(!dec||dec.state!=='configured')return;
-            if(!isKey&&!nFrames)return;
+            if(!isKey&&(!nFrames||skipToKey))return;
+            // keep latency low: if the decoder is falling behind, skip everything until the next keyframe
+            if(dec.decodeQueueSize>6&&!isKey){skipToKey=true;dropped++;return;}
             try{
               dec.decode(new EncodedVideoChunk({type:isKey?'key':'delta',timestamp:(tsCounter++)*16667,data}));
               nFrames++;
             }catch(e){console.log('decode throw',e);cfgKey='';}
           }
           function startH264(){
-            mode='h264';cv.style.display='';img.style.display='none';activeEl=cv;gotFrame=false;nFrames=0;status();
+            mode='h264';cv.style.display='';img.style.display='none';activeEl=cv;gotFrame=false;nFrames=0;lastSeq=ackedSeq=0;skipToKey=false;status();
             if(!('VideoDecoder' in window)||!('WebSocket' in window)){return fallback('WebCodecs not available in this WebView');}
             const proto=location.protocol==='https:'?'wss:':'ws:';
             ws=new WebSocket(proto+'//'+location.host+'/ws?'+q);ws.binaryType='arraybuffer';
@@ -905,8 +1204,12 @@ jobs:
             ws.onmessage=ev=>{
               if(typeof ev.data==='string'){
                 const m=JSON.parse(ev.data);
-                if(m.t==='hello'){srcName=m.source;if(m.source==='none'&&m.err){clearTimeout(watchdog);fallback('server: '+m.err);}}
+                if(m.t==='hello'){srcName=m.source;srv.level=m.level;srv.auto=m.auto;srv.qd=m.qd;srv.cap=m.cap;
+                  let sp=null;try{sp=localStorage.getItem(PRESET_KEY);}catch(e){}
+                  if(sp&&sp!==(m.auto?'auto':m.level)&&ws&&ws.readyState===1)ws.send(JSON.stringify({t:'preset',v:sp}));if(m.source==='none'&&m.err){clearTimeout(watchdog);fallback('server: '+m.err);}}
                 else if(m.t==='info')setInfo(m.msg);
+                else if(m.t==='stats'){srv.level=m.level;srv.auto=m.auto;srv.qd=m.qd;srv.cap=m.cap;status();}
+                else if(m.t==='restart'){needReset=true;nFrames=0;skipToKey=true;setInfo('switching quality...');}
                 else if(m.t==='pong'){srcName=m.source;}
                 return;
               }
@@ -950,18 +1253,20 @@ jobs:
           }
           function frac(e){const r=activeEl.getBoundingClientRect();return [Math.min(1,Math.max(0,(e.clientX-r.left)/r.width)),Math.min(1,Math.max(0,(e.clientY-r.top)/r.height))];}
           let down=null,lastMove=0;
-          function touchMsg(a,e){const [x,y]=frac(e);return {t:'touch',a,fx:x,fy:y,w:cv.width,h:cv.height};}
+          function touchBin(a,e){ // 9 bytes: action u8, x u16, y u16, w u16, h u16 (much smaller than JSON on a weak link)
+            if(!ws||ws.readyState!==1)return;const [x,y]=frac(e);const b=new DataView(new ArrayBuffer(9));
+            b.setUint8(0,a);b.setUint16(1,Math.round(x*65535));b.setUint16(3,Math.round(y*65535));b.setUint16(5,cv.width);b.setUint16(7,cv.height);ws.send(b.buffer);}
           for(const el of [cv,img]){
             el.addEventListener('pointerdown',e=>{e.preventDefault();el.setPointerCapture(e.pointerId);const [x,y]=frac(e);down={x,y,cx:e.clientX,cy:e.clientY,t:Date.now()};
-              if(mode==='h264')send(touchMsg(0,e));});
-            el.addEventListener('pointermove',e=>{if(!down||mode!=='h264')return;const n=performance.now();if(n-lastMove<16)return;lastMove=n;send(touchMsg(2,e));});
+              if(mode==='h264')touchBin(0,e);});
+            el.addEventListener('pointermove',e=>{if(!down||mode!=='h264')return;const n=performance.now();if(n-lastMove<33)return;lastMove=n;touchBin(2,e);});
             el.addEventListener('pointerup',e=>{if(!down)return;e.preventDefault();
-              if(mode==='h264'){send(touchMsg(1,e));}
+              if(mode==='h264'){touchBin(1,e);}
               else{const [x,y]=frac(e);const dt=Date.now()-down.t;const dist=Math.hypot(e.clientX-down.cx,e.clientY-down.cy);
                 if(dist<12){ if(dt>500)post('api/swipe',{fx1:down.x,fy1:down.y,fx2:down.x,fy2:down.y,ms:dt}); else post('api/tap',{fx:down.x,fy:down.y}); }
                 else post('api/swipe',{fx1:down.x,fy1:down.y,fx2:x,fy2:y,ms:Math.min(Math.max(dt,100),1000)});}
               down=null;});
-            el.addEventListener('pointercancel',e=>{if(down&&mode==='h264')send(touchMsg(1,e));down=null;});
+            el.addEventListener('pointercancel',e=>{if(down&&mode==='h264')touchBin(1,e);down=null;});
             el.addEventListener('contextmenu',e=>e.preventDefault());
           }
           document.querySelectorAll('[data-k]').forEach(b=>b.onclick=()=>send({t:'key',name:b.dataset.k,http:{name:b.dataset.k}},'api/key'));
@@ -1035,8 +1340,8 @@ jobs:
           sudo apt-get install -y python3-pil
           curl -fsSL -o cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
           chmod +x cloudflared
-          # scrcpy-server 3.1 powers the H.264 stream. If this download fails the server falls back to adb screenrecord.
-          curl -fsSL -o /tmp/scrcpy-server.jar https://github.com/Genymobile/scrcpy/releases/download/v3.1/scrcpy-server-v3.1 || echo "scrcpy-server download failed"
+          # scrcpy-server 3.3.4 powers the H.264 stream. If this download fails the server falls back to adb screenrecord.
+          curl -fsSL -o /tmp/scrcpy-server.jar https://github.com/Genymobile/scrcpy/releases/download/v3.3.4/scrcpy-server-v3.3.4 || echo "scrcpy-server download failed"
           ls -l /tmp/scrcpy-server.jar || true
           sha256sum /tmp/scrcpy-server.jar || true
       - name: Start tunnel
@@ -1055,7 +1360,7 @@ jobs:
       - name: Run emulator (Google Play image)
         uses: reactivecircus/android-emulator-runner@v2
         with:
-          api-level: 34
+          api-level: ${{ inputs.android || 36 }}
           target: google_apis_playstore
           arch: x86_64
           profile: pixel_5
