@@ -3,8 +3,12 @@ on:
   workflow_dispatch:
     inputs:
       password:
-        description: "Phone password"
-        required: true
+        description: "Phone password (empty when the app stored it encrypted as a repo secret)"
+        required: false
+        default: ""
+      idle_min:
+        description: "Stop when nobody used the phone for N minutes (0 = off)"
+        default: "45"
       minutes:
         description: "Minutes to keep alive"
         default: "240"
@@ -25,10 +29,41 @@ on:
       save:
         description: "Save the phone when it stops (yes/no)"
         default: "yes"
+      name:
+        description: "Name of the saved phone (letters and digits)"
+        default: "main"
+      target:
+        description: "System image"
+        type: choice
+        default: "google_apis_playstore"
+        options:
+          - "google_apis_playstore"
+          - "google_apis"
+      profile:
+        description: "Device profile"
+        type: choice
+        default: "pixel_5"
+        options:
+          - "pixel_5"
+          - "pixel_7"
+          - "pixel_tablet"
+      ram:
+        description: "RAM in MB"
+        default: "3072"
+      cores:
+        description: "CPU cores"
+        default: "2"
+      apk_urls:
+        description: "APK links to install at start (https, separated by space or comma)"
+        default: ""
 permissions:
   contents: write
 env:
-  PHONE_PASS: ${{ inputs.password }}
+  PHONE_PASS: ${{ inputs.password || secrets.PHONE_PASS }}
+  SAVE_KEY: ${{ secrets.PHONE_KEY || inputs.password || secrets.PHONE_PASS }}
+  PHONE_NAME: ${{ inputs.name || 'main' }}
+  APK_URLS: ${{ inputs.apk_urls }}
+  IDLE_MIN: ${{ inputs.idle_min || '0' }}
   MINUTES: ${{ inputs.minutes }}
   NONCE: ${{ inputs.nonce }}
   GH_PUSH_TOKEN: ${{ github.token }}
@@ -45,6 +80,7 @@ jobs:
       - name: Mask password
         run: |
           echo "::add-mask::$PHONE_PASS"
+          echo "::add-mask::$SAVE_KEY"
           echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
       - name: Write helper scripts
         run: |
@@ -68,9 +104,11 @@ jobs:
           # remove the phone password (raw and URL-encoded) from every text file before it is pushed to the public branch
           python3 - <<'SCRUB'
           import os, glob, urllib.parse
-          pw = os.environ.get("PHONE_PASS", "")
-          if len(pw) >= 4:
-              pats = {pw, urllib.parse.quote(pw, safe=""), urllib.parse.quote_plus(pw)}
+          pats = set()
+          for pw in (os.environ.get("PHONE_PASS", ""), os.environ.get("SAVE_KEY", "")):
+              if len(pw) >= 4:
+                  pats |= {pw, urllib.parse.quote(pw, safe=""), urllib.parse.quote_plus(pw)}
+          if pats:
               for f in glob.glob("/tmp/st/*"):
                   if f.endswith(".png"):
                       continue
@@ -98,7 +136,7 @@ jobs:
           Stdlib only (Pillow optional, used only for the polling fallback).
           """
           import base64, collections, hashlib, hmac, io, json, os, queue, select, socket, struct
-          import subprocess, sys, threading, time
+          import subprocess, sys, threading, time, urllib.error, urllib.request
           from http.cookies import SimpleCookie
           from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
           from urllib.parse import urlparse, parse_qs, quote, unquote
@@ -120,7 +158,7 @@ jobs:
               {"id": "high", "name": "High",   "size": 1024, "bps": 2_500_000, "fps": 30, "gop": 1, "cbr": False, "mw": 720, "jq": 65},
           ]
           DEFAULT_LEVEL = int(os.environ.get("START_LEVEL", "2"))  # index 2 = low (ultra and min sit below it)
-          cfg = {"level": DEFAULT_LEVEL, "auto": True, "variant": 0}
+          cfg = {"level": DEFAULT_LEVEL, "auto": True, "variant": 0, "saver": False}
           cfg_lock = threading.Lock()
 
 
@@ -320,7 +358,7 @@ jobs:
                      "CLASSPATH=/data/local/tmp/scrcpy-server.jar", "app_process", "/", "com.genymobile.scrcpy.Server",
                      SCRCPY_VERSION, "log_level=info", "tunnel_forward=true", "audio=false", "control=true",
                      "raw_stream=true", "cleanup=false", "stay_awake=false", "power_off_on_close=false",
-                     f"max_size={L['size']}", f"video_bit_rate={L['bps']}", f"max_fps={L['fps']}",
+                     f"max_size={L['size']}", f"video_bit_rate={L['bps']}", f"max_fps={5 if cfg['saver'] else L['fps']}",
                      "video_codec=h264", "video_codec_options=" + opts]
               log("scrcpy cmd:", " ".join(cmd[1:]))
               logf = open("/tmp/scrcpy.log", "ab", buffering=0)
@@ -484,6 +522,15 @@ jobs:
               return True
 
 
+          def restart_source(why=""):
+              """Restart the video source without changing the quality level."""
+              log("restart video source (%s)" % why)
+              hub.restarting = True
+              hub.reset()
+              broadcast({"t": "restart", "level": cur()["id"]})
+              kill_source()
+
+
           def kill_source():
               cs = sources.get("ctrl")
               try:
@@ -511,7 +558,7 @@ jobs:
 
 
           # ---------------------------------------------------------------- input
-          KEYCODES = {"back": 4, "home": 3, "recents": 187, "enter": 66, "del": 67, "power": 26, "up": 19, "down": 20,
+          KEYCODES = {"notif": 83, "back": 4, "home": 3, "recents": 187, "enter": 66, "del": 67, "power": 26, "up": 19, "down": 20,
                       "vol_up": 24, "vol_down": 25}
 
 
@@ -529,14 +576,14 @@ jobs:
                       return False
 
 
-          def scrcpy_touch(action, fx, fy, vw, vh):
+          def scrcpy_touch(action, fx, fy, vw, vh, pid=0):
               if not vw or not vh:
                   return False
               x = int(min(max(fx, 0.0), 1.0) * (vw - 1))
               y = int(min(max(fy, 0.0), 1.0) * (vh - 1))
               pressure = 0 if action == 1 else 0xFFFF
               # type, action, pointerId(u64), x, y, w, h, pressure(u16), actionButton, buttons
-              return ctrl_send(struct.pack(">BBqiiHHHII", 2, action, -2, x, y, vw, vh, pressure, 0, 0 if action == 1 else 1))
+              return ctrl_send(struct.pack(">BBqiiHHHII", 2, action, (-2 if pid == 0 else -3), x, y, vw, vh, pressure, 0, 0 if action == 1 else 1))
 
 
           def scrcpy_key(code):
@@ -545,13 +592,20 @@ jobs:
               return ok
 
 
+          def clipboard_paste(text):
+              """Sets the phone clipboard and pastes it (scrcpy SET_CLIPBOARD, paste=1). Works for Arabic and any Unicode."""
+              b = text.encode("utf-8")
+              return ctrl_send(struct.pack(">BQBI", 9, 0, 1, len(b)) + b)
+
+
           def type_text(text):
-              if text.isascii() and ctrl_send(b"\x01" + struct.pack(">I", len(text.encode())) + text.encode()):
-                  return
               if not text.isascii():
-                  if ctrl_send(b"\x01" + struct.pack(">I", len(text.encode())) + text.encode()):
+                  # scrcpy text injection and adb input only do ASCII, so non-ASCII text (Arabic...) goes through the clipboard
+                  if clipboard_paste(text):
                       return
-                  raise RuntimeError("adb input text only supports ASCII")
+                  raise RuntimeError("Arabic/Unicode typing needs the H.264 control channel (not ready)")
+              if ctrl_send(b"\x01" + struct.pack(">I", len(text.encode())) + text.encode()):
+                  return
               enc = text.replace(" ", "%s").replace("\n", "%s")
               adb("shell", "input", "text", sh_quote(enc))
               if text.endswith("\n"):
@@ -624,7 +678,7 @@ jobs:
                   a = int(d["a"])
                   fx, fy = float(d["fx"]), float(d["fy"])
                   vw, vh = int(d.get("w") or 0), int(d.get("h") or 0)
-                  if vw > 0 and vh > 0 and scrcpy_touch(a, fx, fy, vw, vh):
+                  if vw > 0 and vh > 0 and scrcpy_touch(a, fx, fy, vw, vh, int(d.get("pid", 0))):
                       return {"via": "scrcpy"}
                   # adb fallback: synthesize tap / swipe on release
                   if a == 0:
@@ -867,10 +921,11 @@ jobs:
                           c.send_frame(0xA, data)
                       elif op == 0x2:
                           # binary touch: action u8, fx u16, fy u16, w u16, h u16  (9 bytes instead of ~90 of JSON)
-                          if len(data) == 9:
-                              a, fx, fy, w, hh = struct.unpack(">BHHHH", data)
-                              if a in (0, 1, 2):
-                                  handle_cmd({"t": "touch", "a": a, "fx": fx / 65535, "fy": fy / 65535, "w": w, "h": hh})
+                          if len(data) in (9, 10):
+                              a, fx, fy, w, hh = struct.unpack(">BHHHH", data[:9])
+                              pid = data[9] if len(data) == 10 else 0
+                              if a in (0, 1, 2) and pid in (0, 1):
+                                  handle_cmd({"t": "touch", "a": a, "fx": fx / 65535, "fy": fy / 65535, "w": w, "h": hh, "pid": pid})
                       elif op == 0x1:
                           try:
                               d = json.loads(data.decode("utf-8"))
@@ -996,6 +1051,445 @@ jobs:
               if os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), "page.html")) else "@@PAGE@@"
 
 
+          # ---------------------------------------------------------------- v14 tools: sim, apps, files, capture, time
+          import re as _re
+          import shutil
+          import tempfile
+          import urllib.request
+
+          UP_DIR = "/tmp/uploads"
+          MAX_UPLOAD = 300 * 1024 * 1024
+          rec = {"on": False, "t0": 0.0}
+          last_active = {"t": time.time()}
+
+
+          def touch_active():
+              last_active["t"] = time.time()
+              try:
+                  open("/tmp/last_active", "w").write(str(int(last_active["t"])))
+              except Exception:
+                  pass
+
+
+          def active_loop():
+              while True:
+                  time.sleep(20)
+                  if hub.clients:
+                      touch_active()
+
+
+          def safe_name(n):
+              n = os.path.basename(str(n or "file")).replace("\\", "_")
+              n = _re.sub(r"[^A-Za-z0-9._ -]", "_", n).strip(" .") or "file"
+              return n[:80]
+
+
+          def valid_pkg(pkg):
+              pkg = str(pkg or "")
+              if not _re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+", pkg):
+                  raise ValueError("bad package name")
+              return pkg
+
+
+          def num(v, lo, hi):
+              f = float(v)
+              if not (lo <= f <= hi):
+                  raise ValueError("out of range")
+              return f
+
+
+          def install_apk(path):
+              out = adb("install", "-r", "-t", path, timeout=240)
+              log("install", os.path.basename(path), out.strip()[:200].replace("\n", " | "))
+              if "Success" not in out:
+                  raise RuntimeError("install failed: " + out.strip()[-160:])
+              return "installed"
+
+
+          def tool_cmd(path, d):
+              """JSON tool endpoints. Returns a dict."""
+              if path == "/api/geo":
+                  lat, lon = num(d["lat"], -90, 90), num(d["lon"], -180, 180)
+                  out = adb("emu", "geo", "fix", repr(lon), repr(lat))
+                  return {"out": out.strip()[:100]}
+              if path == "/api/netspeed":
+                  v = str(d.get("v", "full"))
+                  if v not in ("full", "lte", "hsdpa", "umts", "edge", "gsm"):
+                      raise ValueError("bad speed")
+                  adb("emu", "network", "speed", v)
+                  adb("emu", "network", "delay", {"full": "none", "lte": "none", "hsdpa": "none", "umts": "umts", "edge": "edge", "gsm": "gprs"}[v])
+                  return {}
+              if path == "/api/battery":
+                  pct = int(num(d.get("pct", 100), 1, 100))
+                  adb("emu", "power", "capacity", str(pct))
+                  adb("emu", "power", "ac", "on" if d.get("charging") else "off")
+                  return {}
+              if path == "/api/rotate":
+                  land = str(d.get("v")) == "landscape"
+                  adb("shell", "settings", "put", "system", "accelerometer_rotation", "0")
+                  adb("shell", "settings", "put", "system", "user_rotation", "1" if land else "0")
+                  return {}
+              if path == "/api/touches":
+                  adb("shell", "settings", "put", "system", "show_touches", "1" if d.get("on") else "0")
+                  return {}
+              if path == "/api/density":
+                  v = str(d.get("v", "reset"))
+                  if v == "reset":
+                      adb("shell", "wm", "density", "reset")
+                  else:
+                      adb("shell", "wm", "density", str(int(num(v, 120, 640))))
+                  refresh_size()
+                  return {}
+              if path == "/api/apps":
+                  out = adb("shell", "pm", "list", "packages", "-3", timeout=20)
+                  pk = sorted(l.split(":", 1)[1].strip() for l in out.splitlines() if l.startswith("package:"))
+                  return {"packages": pk}
+              if path == "/api/appact":
+                  pkg, op = valid_pkg(d.get("pkg")), str(d.get("op"))
+                  if op == "open":
+                      return {"out": open_app("pkg", pkg)}
+                  if op == "uninstall":
+                      return {"out": adb("shell", "pm", "uninstall", pkg, timeout=30).strip()}
+                  if op == "clear":
+                      return {"out": adb("shell", "pm", "clear", pkg, timeout=30).strip()}
+                  raise ValueError("bad op")
+              if path == "/api/install_url":
+                  url = str(d.get("url", ""))
+                  if not url.startswith("https://"):
+                      raise ValueError("only https:// links")
+                  os.makedirs(UP_DIR, exist_ok=True)
+                  dst = os.path.join(UP_DIR, "url-%d.apk" % int(time.time()))
+                  req = urllib.request.Request(url, headers={"User-Agent": "cloud-phone"})
+                  n = 0
+                  with urllib.request.urlopen(req, timeout=60) as r, open(dst, "wb") as f:
+                      while True:
+                          b = r.read(1 << 20)
+                          if not b:
+                              break
+                          n += len(b)
+                          if n > MAX_UPLOAD:
+                              raise ValueError("file too big")
+                          f.write(b)
+                  try:
+                      return {"out": install_apk(dst), "bytes": n}
+                  finally:
+                      os.remove(dst)
+              if path == "/api/files":
+                  out = adb("shell", "ls", "-1p", "/sdcard/Download/", timeout=15)
+                  return {"files": [l.strip() for l in out.splitlines() if l.strip() and not l.strip().endswith("/")][:200]}
+              if path == "/api/rec":
+                  if d.get("on"):
+                      if rec["on"]:
+                          return {"out": "already recording"}
+                      adb("shell", "rm", "-f", "/sdcard/rec.mp4")
+                      subprocess.Popen([ADB, "shell", "screenrecord", "--time-limit", "180", "--bit-rate", "2000000", "/sdcard/rec.mp4"],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                      rec.update(on=True, t0=time.time())
+                      return {"out": "recording (max 3 min)"}
+                  adb("shell", "pkill", "-2", "screenrecord")
+                  time.sleep(2)
+                  rec["on"] = False
+                  return {"out": "stopped"}
+              if path == "/api/extend":
+                  m = int(num(d.get("min", 30), 5, 120))
+                  open("/tmp/extend_req", "w").write(str(m))
+                  return {"out": "requested +%d min" % m}
+              raise KeyError(path)
+
+
+          def tool_get(path, qs):
+              """GET tool endpoints. Returns (code, bytes, ctype, extra) or None."""
+              if path == "/api/shot":
+                  png = adb("exec-out", "screencap", "-p", binary=True, timeout=20)
+                  if png[:4] != b"\x89PNG":
+                      return 500, b"screencap failed", "text/plain", None
+                  return 200, png, "image/png", {"Content-Disposition": 'attachment; filename="screenshot-%d.png"' % int(time.time())}
+              if path == "/api/rec.mp4":
+                  tmp = tempfile.mktemp(suffix=".mp4")
+                  adb("pull", "/sdcard/rec.mp4", tmp, timeout=120)
+                  try:
+                      data = open(tmp, "rb").read()
+                  except Exception:
+                      return 404, b"no recording", "text/plain", None
+                  os.remove(tmp)
+                  return 200, data, "video/mp4", {"Content-Disposition": 'attachment; filename="recording-%d.mp4"' % int(time.time())}
+              if path == "/api/pull":
+                  name = safe_name(qs.get("name", [""])[0])
+                  tmp = tempfile.mktemp()
+                  adb("pull", "/sdcard/Download/" + name, tmp, timeout=120)
+                  try:
+                      data = open(tmp, "rb").read()
+                  except Exception:
+                      return 404, b"not found", "text/plain", None
+                  os.remove(tmp)
+                  return 200, data, "application/octet-stream", {"Content-Disposition": 'attachment; filename="%s"' % name}
+              if path == "/api/logcat":
+                  pkg = qs.get("pkg", [""])[0]
+                  out = adb("logcat", "-d", "-v", "threadtime", "-t", "6000", timeout=30)
+                  if pkg:
+                      pkg = valid_pkg(pkg)
+                      pid = adb("shell", "pidof", pkg).strip().split()
+                      keys = set(pid)
+                      lines = []
+                      for l in out.splitlines():
+                          parts = l.split(None, 5)
+                          if pkg in l or (len(parts) > 3 and parts[2] in keys):
+                              lines.append(l)
+                      out = "\n".join(lines[-3000:])
+                  return 200, out.encode("utf-8", "replace"), "text/plain; charset=utf-8", {"Content-Disposition": 'attachment; filename="logcat.txt"'}
+              return None
+
+
+          def handle_upload(h, qs):
+              """POST /api/upload?kind=apk|file&name=x : raw body streamed to disk, then adb install / push."""
+              n = int(h.headers.get("Content-Length", "0"))
+              if n <= 0 or n > MAX_UPLOAD:
+                  raise ValueError("bad size (max 300 MB)")
+              kind = qs.get("kind", ["file"])[0]
+              name = safe_name(qs.get("name", ["file"])[0])
+              os.makedirs(UP_DIR, exist_ok=True)
+              dst = os.path.join(UP_DIR, "%d-%s" % (int(time.time()), name))
+              left = n
+              with open(dst, "wb") as f:
+                  while left > 0:
+                      b = h.rfile.read(min(1 << 20, left))
+                      if not b:
+                          raise ValueError("upload cut")
+                      f.write(b)
+                      left -= len(b)
+              try:
+                  if kind == "apk":
+                      return {"out": install_apk(dst)}
+                  out = adb("push", dst, "/sdcard/Download/" + name, timeout=240)
+                  adb("shell", "am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE", "-d", "file:///sdcard/Download/" + name)
+                  return {"out": "saved to Download/" + name}
+              finally:
+                  os.remove(dst)
+
+
+          def time_info():
+              try:
+                  end = int(open("/tmp/session_end").read().strip())
+              except Exception:
+                  end = 0
+              return {"end": end, "now": int(time.time())}
+
+
+
+          # ---------------------------------------------------------------- v15 extras
+          ROOT = {"on": False}
+          FWD = {}
+          TERM_OK = {"getprop", "pm", "dumpsys", "ls", "df", "ps", "date", "id", "uname", "wm", "settings", "cat", "uptime",
+                     "top", "logcat", "getenforce", "ip", "printenv", "free", "du", "whoami"}
+          TERM_RE = _re.compile(r"^[A-Za-z0-9_./:=,@ +\-]+$")
+
+
+          def term_check(cmd):
+              """Safe terminal: whitelisted read-only commands, no shell metacharacters (unless root mode was switched on)."""
+              cmd = str(cmd or "").strip()
+              if cmd.startswith("adb "):
+                  cmd = cmd[4:].strip()
+              if cmd.startswith("shell "):
+                  cmd = cmd[6:].strip()
+              if not cmd or len(cmd) > 200:
+                  raise ValueError("empty or too long")
+              if ROOT["on"]:
+                  return cmd.split()          # advanced mode: any command (the user turned it on and was warned)
+              if not TERM_RE.match(cmd):
+                  raise ValueError("characters not allowed (no ; | & > < $ quotes)")
+              parts = cmd.split()
+              if parts[0] not in TERM_OK:
+                  raise ValueError("command not allowed: " + parts[0] + " (allowed: " + ", ".join(sorted(TERM_OK)) + ")")
+              if parts[0] == "settings" and (len(parts) < 2 or parts[1] != "get"):
+                  raise ValueError("settings: only 'get' is allowed")
+              if parts[0] == "cat" and not all(x.startswith(("/proc/", "/sys/class/", "/system/build.prop")) for x in parts[1:]) :
+                  raise ValueError("cat: only /proc, /sys/class and /system/build.prop")
+              if parts[0] == "logcat" and not ({"-d", "-t"} & set(parts)):
+                  raise ValueError("logcat: use -d or -t N")
+              if parts[0] == "top" and "-n" not in parts:
+                  raise ValueError("top: use top -b -n 1")
+              if parts[0] == "pm" and (len(parts) < 2 or parts[1] not in ("list", "path")):
+                  raise ValueError("pm: only 'pm list ...' and 'pm path pkg'")
+              if parts[0] == "wm" and (len(parts) != 2 or parts[1] not in ("size", "density")):
+                  raise ValueError("wm: only 'wm size' and 'wm density' (read)")
+              return parts
+
+
+          def term_run(cmd):
+              parts = term_check(cmd)
+              out = adb("shell", *parts, timeout=25)
+              return out[-20000:]
+
+
+          def logtail(pkg, n):
+              n = int(num(n, 20, 2000))
+              out = adb("logcat", "-d", "-v", "threadtime", "-t", str(n * 4 if pkg else n), timeout=25)
+              if pkg:
+                  pkg = valid_pkg(pkg)
+                  keys = set(adb("shell", "pidof", pkg).strip().split())
+                  keep = []
+                  for l in out.splitlines():
+                      parts = l.split(None, 5)
+                      if pkg in l or (len(parts) > 3 and parts[2] in keys):
+                          keep.append(l)
+                  out = "\n".join(keep[-n:])
+              return out[-60000:]
+
+
+          perf_prev = {"t": 0.0, "frames": 0}
+
+
+          def parse_top(text):
+              """CPU busy % from the toybox top header line like '800%cpu  35%user ... 740%idle ...'."""
+              m = _re.search(r"(\d+)%cpu\s.*?(\d+)%idle", text)
+              if not m:
+                  return None
+              total, idle = int(m.group(1)), int(m.group(2))
+              return round(100.0 * (total - idle) / total, 1) if total else None
+
+
+          def parse_meminfo(text):
+              d = {}
+              for l in text.splitlines():
+                  m = _re.match(r"(\w+):\s+(\d+) kB", l)
+                  if m:
+                      d[m.group(1)] = int(m.group(2))
+              if "MemTotal" in d and "MemAvailable" in d:
+                  return {"total_mb": d["MemTotal"] // 1024, "used_mb": (d["MemTotal"] - d["MemAvailable"]) // 1024}
+              return None
+
+
+          def perf_info():
+              top = adb("shell", "top", "-b", "-n", "1", "-m", "6", timeout=20)
+              mem = adb("shell", "cat", "/proc/meminfo", timeout=10)
+              now = time.time()
+              fps = None
+              if perf_prev["t"]:
+                  dt = now - perf_prev["t"]
+                  if dt > 0.5:
+                      fps = round((hub.frames - perf_prev["frames"]) / dt, 1)
+              perf_prev.update(t=now, frames=hub.frames)
+              return {"cpu_pct": parse_top(top), "mem": parse_meminfo(mem), "fps": fps, "top": "\n".join(top.splitlines()[:12])}
+
+
+          DEEP_RE = _re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*:[^\s'\"`$;|&<>\\]{1,300}$")
+
+
+          def deeplink(url, pkg=None):
+              url = str(url or "").strip()
+              if not DEEP_RE.match(url):
+                  raise ValueError("bad link (http(s)://, geo:, tel:, market:// or app scheme, no spaces or & ; | quotes)")
+              cmd = ["shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", url]
+              if pkg:
+                  cmd += ["-p", valid_pkg(pkg)]
+              return adb(*cmd, timeout=20).strip()[-300:]
+
+
+          def set_timezone(tz):
+              if not _re.fullmatch(r"[A-Za-z_]+(/[A-Za-z_+\-0-9]+){0,2}", str(tz or "")):
+                  raise ValueError("bad time zone, example: Africa/Casablanca")
+              out = adb("shell", "cmd", "alarm", "set-timezone", tz, timeout=15).strip()
+              if "rror" in out or "xception" in out or "nknown" in out:
+                  out = adb("shell", "service", "call", "alarm", "3", "s16", tz, timeout=15).strip()
+              return out[-200:] or "requested"
+
+
+          def set_locale(loc):
+              if not _re.fullmatch(r"[a-z]{2,3}(-[A-Z]{2})?", str(loc or "")):
+                  raise ValueError("bad language, example: ar-MA or fr-FR")
+              out = adb("shell", "settings", "put", "system", "system_locales", loc, timeout=15).strip()
+              adb("shell", "am", "broadcast", "-a", "android.intent.action.LOCALE_CHANGED", timeout=15)
+              return out[-200:] or "requested (may need a reboot or root on newer Android)"
+
+
+          def set_root(on):
+              if not on:
+                  out = adb("unroot", timeout=20).strip()
+                  ROOT["on"] = False
+              else:
+                  out = adb("root", timeout=30).strip()
+                  if "cannot" in out.lower() or "production" in out.lower() or "denied" in out.lower():
+                      raise ValueError("root is not available on this image (Google Play images are not rootable). " + out[:120])
+                  ROOT["on"] = True
+              time.sleep(2)
+              adb("wait-for-device", timeout=30)
+              restart_source("adb root toggled")      # adbd restart drops the port forwards
+              return out or "ok"
+
+
+          def fwd_get(port, rest):
+              port = int(num(port, 1, 65535))
+              if not rest.startswith("/"):
+                  rest = "/" + rest
+              hp = FWD.get(port)
+              if not hp:
+                  out = adb("forward", "tcp:0", "tcp:%d" % port, timeout=10).strip()
+                  hp = int(out.split()[-1])
+                  FWD[port] = hp
+              try:
+                  with urllib.request.urlopen("http://127.0.0.1:%d%s" % (hp, rest), timeout=20) as r:
+                      body = r.read(20 * 1024 * 1024)
+                      return r.status, body, r.headers.get("Content-Type", "application/octet-stream")
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read(1 << 20), e.headers.get("Content-Type", "text/plain")
+
+
+          def frozen_decision(idle_s, clients, source, prev_hash, cur_hash):
+              """Watchdog for a frozen picture: no video frames for 60 s while the screen content really changed."""
+              if source != "scrcpy" or not clients or idle_s < 60:
+                  return False
+              return prev_hash is not None and cur_hash != prev_hash
+
+
+          def frozen_loop():
+              prev = None
+              while True:
+                  time.sleep(20)
+                  try:
+                      if hub.source != "scrcpy" or not hub.clients or hub.idle_for() < 60:
+                          prev = None
+                          continue
+                      h = hashlib.md5(adb("exec-out", "screencap", "-p", binary=True, timeout=20)).hexdigest()
+                      if frozen_decision(hub.idle_for(), len(hub.clients), hub.source, prev, h):
+                          restart_source("watchdog: picture frozen for 60 s but the screen changed")
+                          prev = None
+                      else:
+                          prev = h
+                  except Exception as e:
+                      log("frozen watchdog:", e)
+
+
+          def speed_bytes(n):
+              return os.urandom(int(num(n, 1000, 2_000_000)))
+
+
+          def tool_cmd2(path, d):
+              if path == "/api/term":
+                  return {"out": term_run(d.get("cmd"))}
+              if path == "/api/deeplink":
+                  return {"out": deeplink(d.get("url"), d.get("pkg") or None)}
+              if path == "/api/tz":
+                  return {"out": set_timezone(d.get("tz"))}
+              if path == "/api/locale":
+                  return {"out": set_locale(d.get("lang"))}
+              if path == "/api/root":
+                  return {"out": set_root(bool(d.get("on")))}
+              if path == "/api/saver":
+                  on = bool(d.get("on"))
+                  if on != cfg["saver"]:
+                      cfg["saver"] = on
+                      restart_source("data saver %s" % on)
+                  return {"out": "data saver " + ("on (max 5 fps)" if on else "off")}
+              if path == "/api/perf":
+                  return perf_info()
+              if path == "/api/logtail":
+                  return {"out": logtail(d.get("pkg") or "", d.get("n", 300))}
+              raise KeyError(path)
+
+
+          V15_POST = ("/api/term", "/api/deeplink", "/api/tz", "/api/locale", "/api/root", "/api/saver", "/api/perf", "/api/logtail")
+
+
           class H(BaseHTTPRequestHandler):
               protocol_version = "HTTP/1.1"
 
@@ -1046,6 +1540,26 @@ jobs:
                           extra["Content-Encoding"] = "gzip"
                           return self.send(200, gzip.compress(body, 6), "text/html; charset=utf-8", extra)
                       return self.send(200, body, "text/html; charset=utf-8", extra)
+                  touch_active()
+                  if u.path == "/api/speed":
+                      try:
+                          return self.send(200, speed_bytes(qs.get("bytes", ["300000"])[0]), "application/octet-stream")
+                      except Exception as e:
+                          return self.send(400, str(e)[:200].encode())
+                  if u.path.startswith("/fwd/"):
+                      try:
+                          _, _, port, *rest = u.path.split("/", 3)
+                          code, body, ct = fwd_get(port, "/" + (rest[0] if rest else "") + ("?" + u.query if u.query else ""))
+                          return self.send(code, body, ct)
+                      except Exception as e:
+                          return self.send(502, ("forward failed: %s" % str(e)[:150]).encode())
+                  if u.path.startswith("/api/") and u.path not in ("/api/status",):
+                      try:
+                          r = tool_get(u.path, qs)
+                      except Exception as e:
+                          return self.send(400, str(e)[:200].encode())
+                      if r:
+                          return self.send(*r)
                   if u.path == "/ws":
                       if self.headers.get("Upgrade", "").lower() != "websocket":
                           return self.send(400, b"websocket expected")
@@ -1058,7 +1572,7 @@ jobs:
                           pass
                       st = {"source": hub.source, "err": hub.err, "frames": hub.frames, "bytes": hub.bytes,
                             "idle": round(hub.idle_for(), 1), "clients": len(hub.clients),
-                            "control": bool(sources["ctrl"]), "level": cur()["id"], "auto": cfg["auto"], "qdelay": adapt["qd"], "screen": [dev["pw"], dev["ph"]], "log": lines}
+                            "control": bool(sources["ctrl"]), "saver": cfg["saver"], "root": ROOT["on"], "time": time_info(), "recording": rec["on"], "level": cur()["id"], "auto": cfg["auto"], "qdelay": adapt["qd"], "screen": [dev["pw"], dev["ph"]], "log": lines}
                       return self.send(200, json.dumps(st).encode(), "application/json")
                   if u.path == "/frame":
                       ensure_poll()
@@ -1098,10 +1612,21 @@ jobs:
                       return self.send(200, b'{"ok":true}', "application/json", self.cookie_hdr() if TOKEN else None)
                   if not self.authed(qs):
                       return self.send(401, b"unauthorized")
+                  touch_active()
+                  if u.path == "/api/upload":
+                      try:
+                          return self.send(200, json.dumps(dict(ok=True, **handle_upload(self, qs))).encode(), "application/json")
+                      except Exception as e:
+                          return self.send(400, json.dumps({"ok": False, "error": str(e)[:200]}).encode(), "application/json")
                   try:
                       n = int(self.headers.get("Content-Length", "0"))
                       d = json.loads(self.rfile.read(n) or b"{}")
                       p = u.path
+                      if p in ("/api/geo", "/api/netspeed", "/api/battery", "/api/rotate", "/api/touches", "/api/density", "/api/apps",
+                               "/api/appact", "/api/install_url", "/api/files", "/api/rec", "/api/extend"):
+                          return self.send(200, json.dumps(dict(ok=True, **tool_cmd(p, d))).encode(), "application/json")
+                      if p in V15_POST:
+                          return self.send(200, json.dumps(dict(ok=True, **tool_cmd2(p, d))).encode(), "application/json")
                       if p == "/api/tap":
                           adb_tap(d["fx"], d["fy"])
                       elif p == "/api/swipe":
@@ -1133,11 +1658,14 @@ jobs:
           if __name__ == "__main__":
               if not TOKEN:
                   log("WARNING: PHONE_TOKEN not set, no auth")
-              log("phone_server v10 starting, port", PORT, "source pref", SOURCE_PREF)
+              log("phone_server v15 starting, port", PORT, "source pref", SOURCE_PREF)
               refresh_size()
               log("screen size", dev)
               threading.Thread(target=source_loop, daemon=True).start()
               threading.Thread(target=adapt_loop, daemon=True).start()
+              threading.Thread(target=active_loop, daemon=True).start()
+              threading.Thread(target=frozen_loop, daemon=True).start()
+              touch_active()
               Server(("0.0.0.0", PORT), H).serve_forever()
           PYSRV
           cat > /tmp/page.html <<'PAGEHTML'
@@ -1162,12 +1690,43 @@ jobs:
           .row.q button.ac{outline:2px solid #fc3}
           #st{white-space:pre-line}
           #mode{position:absolute;top:2px;right:4px;font-size:11px;padding:4px 8px;border:0;border-radius:6px;background:#0008;color:#fff}
+          #tools{display:none;position:fixed;inset:0;background:#000d;z-index:9;overflow:auto;padding:10px;box-sizing:border-box;touch-action:pan-y}
+          #tools h4{margin:12px 0 6px;color:#fc3;font-size:14px}
+          #tools .g{display:flex;flex-wrap:wrap;gap:6px}
+          #tools button,#tools select,#tools input{padding:9px 11px;font-size:14px;border:0;border-radius:8px;background:#444;color:#fff}
+          #tools input{background:#fff;color:#000;min-width:0}
+          #tools .x{background:#a33;float:right}
+          #tmsg{font-size:12px;color:#8f8;white-space:pre-wrap;margin:6px 0;max-height:30vh;overflow:auto}
+          #applist button{font-size:12px;padding:6px 8px}
+          #kb{display:none;background:#222;padding:4px 4px 6px}
+          #kb .kr{display:flex;gap:3px;margin-bottom:3px;direction:ltr}
+          #kb button{flex:1;min-width:0;padding:10px 0;font-size:17px;border:0;border-radius:6px;background:#555;color:#fff}
+          #kb button.fn{background:#357;font-size:13px}
+          #tools pre{font-size:11px;white-space:pre-wrap;background:#111;color:#cfc;padding:6px;border-radius:6px;max-height:30vh;overflow:auto}
           </style></head><body><div id=wrap><div id=scr><canvas id=cv width=360 height=640></canvas><img id=img alt="" draggable=false>
           <div id=st>starting...</div><button id=mode>...</button></div>
-          <div class="row q" id=qrow><button data-p=auto>Auto</button><button data-p=ultra>Ultra</button><button data-p=min>Min</button><button data-p=low>Low</button><button data-p=med>Medium</button><button data-p=high>High</button><button id=statbtn style="flex:.7">Stats</button></div>
+          <div class="row q" id=qrow><button data-p=auto>Auto</button><button data-p=ultra>Ultra</button><button data-p=min>Min</button><button data-p=low>Low</button><button data-p=med>Medium</button><button data-p=high>High</button><button id=statbtn style="flex:.7">Stats</button><button id=toolsbtn style="flex:.8">Tools</button></div>
           <div class=row><button data-k=back>&#9664;</button><button data-k=home>&#9679;</button><button data-k=recents>&#9632;</button><button data-k=del>&#9003;</button><button data-k=power>&#9211;</button></div>
           <div class="row apps"><button data-a=settings>Settings</button><button data-a=playstore>Play Store</button><button data-a=apps>All apps</button><button data-a=wifi>Wi-Fi</button><button id=pkg>Open pkg</button></div>
-          <div id=txt><input id=in placeholder="Type text" autocomplete=off autocapitalize=off><button id=send>Send</button><button id=ent style="background:#357">Enter</button></div></div>
+          <div id=txt><input id=in placeholder="Type text" autocomplete=off autocapitalize=off><button id=send>Send</button><button id=ent style="background:#357">Enter</button><button id=kbbtn style="background:#555">&#9000;</button></div><div id=kb></div></div>
+          <div id=tools><button class=x id=tclose>Close</button><div id=ttime style="font-size:13px"></div><div id=tmsg></div>
+          <h4>Control</h4><div class=g><button data-act=rot-p>Portrait</button><button data-act=rot-l>Landscape</button><button data-act=touch-on>Show touches on</button><button data-act=touch-off>off</button><button data-k=notif>Notifications</button><button data-k=vol_up>Vol +</button><button data-k=vol_down>Vol -</button></div>
+          <h4>Screen size (DPI)</h4><div class=g><button data-dpi=reset>Default</button><button data-dpi=320>Small UI (320)</button><button data-dpi=420>420</button><button data-dpi=560>Large (560)</button><button data-dpi=200>Tablet-like (200)</button></div>
+          <h4>GPS</h4><div class=g><select id=geosel><option value="33.5731,-7.5898">Casablanca</option><option value="34.0209,-6.8416">Rabat</option><option value="31.6295,-7.9811">Marrakech</option><option value="35.7595,-5.8340">Tangier</option><option value="48.8566,2.3522">Paris</option><option value="40.7128,-74.0060">New York</option></select><button id=geogo>Set location</button><input id=geoman placeholder="lat,lon" size=16><button id=geoman2>Set</button></div>
+          <h4>Network and battery</h4><div class=g><button data-net=full>Fast</button><button data-net=lte>4G</button><button data-net=umts>3G</button><button data-net=edge>Slow (EDGE)</button><button data-bat=15>Battery 15%</button><button data-bat=100>100%</button></div>
+          <h4>Apps</h4><div class=g><button id=pickapk>Upload APK</button><input type=file id=apkf accept=".apk" style="display:none"><input id=apkurl placeholder="https://...apk" style="flex:1"><button id=apkurlgo>Install link</button><button id=listapps>Installed apps</button></div><div id=applist class=g style="margin-top:6px"></div>
+          <h4>Files (Download folder)</h4><div class=g><button id=pickfile>Upload file</button><input type=file id=filef style="display:none"><button id=listfiles>List files</button></div><div id=filelist class=g style="margin-top:6px"></div>
+          <h4>Capture</h4><div class=g><a href="api/shot" download><button>Screenshot</button></a><button id=recon>Record start</button><button id=recoff>Record stop</button><a href="api/rec.mp4" download><button>Get video</button></a><input id=lcpkg placeholder="package for logcat (optional)" size=22><button id=lcgo>Logcat</button></div>
+          <h4>Data saver and quality</h4><div class=g><button id=saveron>Data saver on (5 fps)</button><button id=saveroff>off</button><button id=remeasure>Measure speed again</button></div>
+          <h4>Apps from stores</h4><div class=g><button id=fdroid>Install F-Droid (no Google account)</button><button data-a=playstore>Open Play Store</button></div><div style="font-size:12px;color:#fc9">Play Store: sign in only with a throwaway Google account. This is a temporary public cloud machine, the account can be flagged or exposed.</div>
+          <h4>Open a link or intent</h4><div class=g><input id=dlurl placeholder="https://... or geo:33.5,-7.6" style="flex:1"><button id=dlgo>Open</button></div>
+          <h4>Performance</h4><div class=g><button id=perfgo>Refresh CPU / RAM / FPS</button></div><pre id=perfout>-</pre>
+          <h4>Live logcat</h4><div class=g><input id=ltpkg placeholder="package (optional)" size=20><button id=ltgo>Show last lines</button><button id=ltauto>Auto refresh</button></div><pre id=ltout>-</pre>
+          <h4>Terminal (safe adb shell)</h4><div class=g><input id=termin placeholder="getprop ro.build.version.release" style="flex:1"><button id=termgo>Run</button></div><div style="font-size:11px;color:#aaa">Allowed: getprop, pm list, dumpsys, ls, df, ps, settings get, wm size, top -b -n 1, logcat -d ... No pipes or ; &amp; quotes.</div><pre id=termout>-</pre>
+          <h4>Port forwarding</h4><div class=g><input id=fwdport placeholder="port inside the cloud phone, e.g. 8080" size=26><button id=fwdgo>Open in browser</button></div><div style="font-size:11px;color:#aaa">Opens http://localhost:PORT of the cloud phone through this page (GET only).</div>
+          <h4>Time zone and language</h4><div class=g><input id=tzin placeholder="Africa/Casablanca" value="Africa/Casablanca"><button id=tzgo>Set time zone</button><input id=langin placeholder="ar-MA" size=8><button id=langgo>Set language</button></div>
+          <h4>Advanced: root</h4><div class=g><button id=rooton>adb root on</button><button id=rootoff>off</button></div><div style="font-size:11px;color:#f99">Warning: root mode unlocks any adb shell command in the terminal. Works only on images without Play Store (Google APIs). It restarts the stream for a few seconds.</div>
+          <h4>Session time</h4><div class=g><button data-ext=30>+30 min</button><button data-ext=60>+60 min</button></div></div>
           <script>
           // password: comes in the URL fragment (#t=...), is sent once in a POST body, and the server answers with an HttpOnly cookie.
           // Nothing secret stays in the address bar, the query string or sessionStorage.
@@ -1263,7 +1822,7 @@ jobs:
             }catch(e){console.log('decode throw',e);cfgKey='';}
           }
           function startH264(){
-            mode='h264';cv.style.display='';img.style.display='none';activeEl=cv;gotFrame=false;nFrames=0;lastSeq=ackedSeq=0;skipToKey=false;status();
+            ptrs.clear();mode='h264';cv.style.display='';img.style.display='none';activeEl=cv;gotFrame=false;nFrames=0;lastSeq=ackedSeq=0;skipToKey=false;status();
             if(!('VideoDecoder' in window)||!('WebSocket' in window)){return fallback('WebCodecs not available in this WebView');}
             const proto=location.protocol==='https:'?'wss:':'ws:';
             ws=new WebSocket(proto+'//'+location.host+'/ws?'+q);ws.binaryType='arraybuffer';
@@ -1308,7 +1867,7 @@ jobs:
               }catch(e){await new Promise(s=>setTimeout(s,1000));}
             }
           }
-          function startPoll(){mode='poll';cv.style.display='none';img.style.display='';activeEl=img;pollRun++;last=0;pollLoop(pollRun);modeBtn.textContent='Try H.264';status();}
+          function startPoll(){ptrs.clear();mode='poll';cv.style.display='none';img.style.display='';activeEl=img;pollRun++;last=0;pollLoop(pollRun);modeBtn.textContent='Try H.264';status();}
           function stopPoll(){pollRun++;}
           modeBtn.onclick=()=>{ if(mode==='h264'){stopH264();startPoll();} else {stopPoll();wsFails=0;decErrors=0;startH264();modeBtn.textContent='Use images';} };
           modeBtn.textContent='Use images';
@@ -1321,20 +1880,23 @@ jobs:
           }
           function frac(e){const r=activeEl.getBoundingClientRect();return [Math.min(1,Math.max(0,(e.clientX-r.left)/r.width)),Math.min(1,Math.max(0,(e.clientY-r.top)/r.height))];}
           let down=null,lastMove=0;
-          function touchBin(a,e){ // 9 bytes: action u8, x u16, y u16, w u16, h u16 (much smaller than JSON on a weak link)
-            if(!ws||ws.readyState!==1)return;const [x,y]=frac(e);const b=new DataView(new ArrayBuffer(9));
+          const ptrs=new Map();
+          function touchBin(a,e,idx){ // 10 bytes: action u8, x u16, y u16, w u16, h u16, finger u8 (much smaller than JSON on a weak link)
+            if(!ws||ws.readyState!==1)return;const [x,y]=frac(e);const b=new DataView(new ArrayBuffer(10));b.setUint8(9,idx||0);
             b.setUint8(0,a);b.setUint16(1,Math.round(x*65535));b.setUint16(3,Math.round(y*65535));b.setUint16(5,cv.width);b.setUint16(7,cv.height);ws.send(b.buffer);}
           for(const el of [cv,img]){
-            el.addEventListener('pointerdown',e=>{e.preventDefault();el.setPointerCapture(e.pointerId);const [x,y]=frac(e);down={x,y,cx:e.clientX,cy:e.clientY,t:Date.now()};
-              if(mode==='h264')touchBin(0,e);});
-            el.addEventListener('pointermove',e=>{if(!down||mode!=='h264')return;const n=performance.now();if(n-lastMove<33)return;lastMove=n;touchBin(2,e);});
-            el.addEventListener('pointerup',e=>{if(!down)return;e.preventDefault();
-              if(mode==='h264'){touchBin(1,e);}
-              else{const [x,y]=frac(e);const dt=Date.now()-down.t;const dist=Math.hypot(e.clientX-down.cx,e.clientY-down.cy);
-                if(dist<12){ if(dt>500)post('api/swipe',{fx1:down.x,fy1:down.y,fx2:down.x,fy2:down.y,ms:dt}); else post('api/tap',{fx:down.x,fy:down.y}); }
-                else post('api/swipe',{fx1:down.x,fy1:down.y,fx2:x,fy2:y,ms:Math.min(Math.max(dt,100),1000)});}
+            el.addEventListener('pointerdown',e=>{e.preventDefault();el.setPointerCapture(e.pointerId);
+              if(mode==='h264'){if(ptrs.size>=2)return;const idx=[...ptrs.values()].includes(0)?1:0;ptrs.set(e.pointerId,idx);touchBin(0,e,idx);}
+              else{const [x,y]=frac(e);down={x,y,cx:e.clientX,cy:e.clientY,t:Date.now()};}});
+            el.addEventListener('pointermove',e=>{if(mode!=='h264')return;const idx=ptrs.get(e.pointerId);if(idx===undefined)return;const n=performance.now();if(n-lastMove<16)return;lastMove=n;touchBin(2,e,idx);});
+            el.addEventListener('pointerup',e=>{e.preventDefault();
+              if(mode==='h264'){const idx=ptrs.get(e.pointerId);if(idx!==undefined){touchBin(1,e,idx);ptrs.delete(e.pointerId);}return;}
+              if(!down)return;
+              const [x,y]=frac(e);const dt=Date.now()-down.t;const dist=Math.hypot(e.clientX-down.cx,e.clientY-down.cy);
+              if(dist<12){ if(dt>500)post('api/swipe',{fx1:down.x,fy1:down.y,fx2:down.x,fy2:down.y,ms:dt}); else post('api/tap',{fx:down.x,fy:down.y}); }
+              else post('api/swipe',{fx1:down.x,fy1:down.y,fx2:x,fy2:y,ms:Math.min(Math.max(dt,100),1000)});
               down=null;});
-            el.addEventListener('pointercancel',e=>{if(down&&mode==='h264')touchBin(1,e);down=null;});
+            el.addEventListener('pointercancel',e=>{if(mode==='h264'){const idx=ptrs.get(e.pointerId);if(idx!==undefined){touchBin(1,e,idx);ptrs.delete(e.pointerId);}}down=null;});
             el.addEventListener('contextmenu',e=>e.preventDefault());
           }
           document.querySelectorAll('[data-k]').forEach(b=>b.onclick=()=>send({t:'key',name:b.dataset.k,http:{name:b.dataset.k}},'api/key'));
@@ -1344,8 +1906,93 @@ jobs:
           document.getElementById('send').onclick=()=>{if(inp.value){send({t:'text',text:inp.value,http:{text:inp.value}},'api/text');inp.value='';}};
           document.getElementById('ent').onclick=()=>send({t:'key',name:'enter',http:{name:'enter'}},'api/key');
           inp.addEventListener('keydown',e=>{if(e.key==='Enter')document.getElementById('send').click();});
+
+          // ---------- v14: countdown, tools panel
+          let endAt=0,skew=0,leftTxt='';
+          async function api(path,d){try{const r=await fetch(path,{method:'POST',body:JSON.stringify(d||{}),headers:{'Content-Type':'application/json'}});return await r.json();}catch(e){return {ok:false,error:String(e)};}}
+          function tmsg(t){const m=document.getElementById('tmsg');m.textContent=t;}
+          function fmtLeft(){if(!endAt)return '';const s=Math.max(0,Math.round(endAt-(Date.now()/1000+skew)));return Math.floor(s/60)+'m '+String(s%60).padStart(2,'0')+'s';}
+          async function pollTime(){try{const r=await fetch('api/status',{cache:'no-store'});if(r.ok){const j=await r.json();if(j.time&&j.time.end){endAt=j.time.end;skew=j.time.now-Date.now()/1000;}}}catch(e){}}
+          setInterval(()=>{const l=fmtLeft();leftTxt=l?'time left '+l:'';const t=document.getElementById('ttime');if(t)t.textContent=leftTxt;
+            if(l&&!lastInfo&&showStats){/* shown through status() */}},1000);
+          setInterval(pollTime,30000);setTimeout(pollTime,3000);
+          const _status=status;status=function(){_status();if(showStats&&leftTxt&&!lastInfo.includes('time left')){st.textContent+=(st.textContent?'\n':'')+leftTxt;}};
+          const T_=document.getElementById('tools');
+          document.getElementById('toolsbtn').onclick=()=>{T_.style.display='block';pollTime();};
+          document.getElementById('tclose').onclick=()=>{T_.style.display='none';};
+          T_.querySelectorAll('[data-k]').forEach(b=>b.onclick=()=>send({t:'key',name:b.dataset.k,http:{name:b.dataset.k}},'api/key'));
+          T_.querySelectorAll('[data-act]').forEach(b=>b.onclick=async()=>{const a=b.dataset.act;
+            const r=a==='rot-p'?await api('api/rotate',{v:'portrait'}):a==='rot-l'?await api('api/rotate',{v:'landscape'}):await api('api/touches',{on:a==='touch-on'});tmsg(r.ok?'done':'error: '+(r.error||''));});
+          T_.querySelectorAll('[data-dpi]').forEach(b=>b.onclick=async()=>{const r=await api('api/density',{v:b.dataset.dpi});tmsg(r.ok?'done (apps may restart)':'error: '+(r.error||''));});
+          T_.querySelectorAll('[data-net]').forEach(b=>b.onclick=async()=>{const r=await api('api/netspeed',{v:b.dataset.net});tmsg(r.ok?'network: '+b.dataset.net:'error: '+(r.error||''));});
+          T_.querySelectorAll('[data-bat]').forEach(b=>b.onclick=async()=>{const r=await api('api/battery',{pct:+b.dataset.bat,charging:b.dataset.bat==='100'});tmsg(r.ok?'battery set':'error: '+(r.error||''));});
+          async function setGeo(v){const [la,lo]=v.split(',').map(x=>parseFloat(x.trim()));const r=await api('api/geo',{lat:la,lon:lo});tmsg(r.ok?'location set: '+la+', '+lo:'error: '+(r.error||''));}
+          document.getElementById('geogo').onclick=()=>setGeo(document.getElementById('geosel').value);
+          document.getElementById('geoman2').onclick=()=>{const v=document.getElementById('geoman').value;if(v)setGeo(v);};
+          async function upload(file,kind){if(!file)return;tmsg('uploading '+file.name+' ('+(file.size/1048576).toFixed(1)+' MB)...');
+            try{const r=await fetch('api/upload?kind='+kind+'&name='+encodeURIComponent(file.name),{method:'POST',body:file,headers:{'Content-Type':'application/octet-stream'}});const j=await r.json();tmsg(j.ok?j.out:'error: '+j.error);}catch(e){tmsg('upload failed: '+e);}}
+          document.getElementById('pickapk').onclick=()=>document.getElementById('apkf').click();
+          document.getElementById('apkf').onchange=e=>{upload(e.target.files[0],'apk');e.target.value='';};
+          document.getElementById('pickfile').onclick=()=>document.getElementById('filef').click();
+          document.getElementById('filef').onchange=e=>{upload(e.target.files[0],'file');e.target.value='';};
+          document.getElementById('apkurlgo').onclick=async()=>{const u=document.getElementById('apkurl').value.trim();if(!u)return;tmsg('downloading and installing...');const r=await api('api/install_url',{url:u});tmsg(r.ok?'installed':'error: '+(r.error||''));};
+          document.getElementById('listapps').onclick=async()=>{const r=await api('api/apps');const box=document.getElementById('applist');box.innerHTML='';if(!r.ok){tmsg('error: '+(r.error||''));return;}
+            if(!r.packages.length)box.textContent='No user apps installed.';
+            r.packages.forEach(p=>{const d=document.createElement('div');d.style.cssText='width:100%;font-size:12px';d.append(p+' ');
+              for(const [op,lb] of [['open','Open'],['clear','Clear data'],['uninstall','Uninstall']]){const b=document.createElement('button');b.textContent=lb;b.onclick=async()=>{if(op!=='open'&&!confirm(lb+' '+p+'?'))return;const x=await api('api/appact',{pkg:p,op});tmsg(x.ok?(x.out||'done'):'error: '+(x.error||''));if(op==='uninstall')d.remove();};d.append(b);}
+              box.append(d);});};
+          document.getElementById('listfiles').onclick=async()=>{const r=await api('api/files');const box=document.getElementById('filelist');box.innerHTML='';if(!r.ok){tmsg('error: '+(r.error||''));return;}
+            if(!r.files.length)box.textContent='Download folder is empty.';
+            r.files.forEach(f=>{const a=document.createElement('a');a.href='api/pull?name='+encodeURIComponent(f);a.download=f;const b=document.createElement('button');b.textContent=f;a.append(b);box.append(a);});};
+          document.getElementById('recon').onclick=async()=>{const r=await api('api/rec',{on:true});tmsg(r.ok?r.out:'error: '+(r.error||''));};
+          document.getElementById('recoff').onclick=async()=>{const r=await api('api/rec',{on:false});tmsg(r.ok?'stopped, tap Get video':'error: '+(r.error||''));};
+          document.getElementById('lcgo').onclick=()=>{const p=document.getElementById('lcpkg').value.trim();location.href='api/logcat'+(p?'?pkg='+encodeURIComponent(p):'');};
+          T_.querySelectorAll('[data-ext]').forEach(b=>b.onclick=async()=>{const r=await api('api/extend',{min:+b.dataset.ext});tmsg(r.ok?r.out+' (takes a few seconds, 6h job limit applies)':'error: '+(r.error||''));setTimeout(pollTime,9000);});
+          // ---------- v15: keyboard, auto speed test, dev tools
+          {
+          const kb=document.getElementById('kb');let layout='ar',shift=false;
+          const L={
+           ar:[['ض','ص','ث','ق','ف','غ','ع','ه','خ','ح','ج'],['ش','س','ي','ب','ل','ا','ت','ن','م','ك','ط'],['ئ','ء','ؤ','ر','ى','ة','و','ز','ظ','د','ذ']],
+           en:[['q','w','e','r','t','y','u','i','o','p'],['a','s','d','f','g','h','j','k','l'],['z','x','c','v','b','n','m']],
+           num:[['1','2','3','4','5','6','7','8','9','0'],['@','#','$','%','&','-','+','(',')','/'],['*','"',"'",':',';','!','?','.',',','_']]};
+          function draw(){kb.innerHTML='';
+           L[layout].forEach(row=>{const d=document.createElement('div');d.className='kr';row.forEach(k=>{const b=document.createElement('button');const t=(layout==='en'&&shift)?k.toUpperCase():k;b.textContent=t;b.onclick=()=>{inp.value+=t;if(layout==='en'&&shift){shift=false;draw();}};d.append(b);});kb.append(d);});
+           const d=document.createElement('div');d.className='kr';
+           const mk=(t,f,fn)=>{const b=document.createElement('button');b.textContent=t;if(fn)b.className='fn';b.onclick=f;d.append(b);return b;};
+           mk('ع/EN/123',()=>{layout=layout==='ar'?'en':layout==='en'?'num':'ar';draw();},1);
+           if(layout==='en')mk('Shift',()=>{shift=!shift;draw();},1);
+           mk('space',()=>{inp.value+=' ';},1).style.flex='3';
+           mk('\u232b',()=>{inp.value=inp.value.slice(0,-1);},1);
+           mk('Send',()=>document.getElementById('send').click(),1);
+           kb.append(d);}
+          document.getElementById('kbbtn').onclick=()=>{kb.style.display=kb.style.display==='block'?'none':'block';if(kb.style.display==='block')draw();};
+          }
+          async function runApi(path,d,ok){const r=await api(path,d);tmsg(r.ok?(ok||r.out||'done'):'error: '+(r.error||''));return r;}
+          document.getElementById('saveron').onclick=()=>runApi('api/saver',{on:true});
+          document.getElementById('saveroff').onclick=()=>runApi('api/saver',{on:false});
+          document.getElementById('fdroid').onclick=async()=>{tmsg('downloading F-Droid...');const r=await api('api/install_url',{url:'https://f-droid.org/F-Droid.apk'});tmsg(r.ok?'F-Droid installed (open it from "All apps")':'error: '+(r.error||''));};
+          T_.querySelectorAll('[data-a=playstore]').forEach(b=>b.onclick=()=>{T_.style.display='none';send({t:'app',name:'playstore',http:{name:'playstore'}},'api/app');});
+          document.getElementById('dlgo').onclick=()=>{const u=document.getElementById('dlurl').value.trim();if(u)runApi('api/deeplink',{url:u});};
+          document.getElementById('perfgo').onclick=async()=>{const r=await api('api/perf');document.getElementById('perfout').textContent=r.ok?('CPU '+(r.cpu_pct==null?'?':r.cpu_pct+'%')+' | RAM '+(r.mem?r.mem.used_mb+'/'+r.mem.total_mb+' MB':'?')+' | stream fps '+(r.fps==null?'(press again)':r.fps)+'\n'+r.top):'error: '+(r.error||'');};
+          async function logtail(){const r=await api('api/logtail',{pkg:document.getElementById('ltpkg').value.trim(),n:300});const o=document.getElementById('ltout');o.textContent=r.ok?(r.out||'(empty)'):'error: '+(r.error||'');o.scrollTop=o.scrollHeight;}
+          document.getElementById('ltgo').onclick=logtail;
+          let ltTimer=0;document.getElementById('ltauto').onclick=function(){if(ltTimer){clearInterval(ltTimer);ltTimer=0;this.textContent='Auto refresh';}else{logtail();ltTimer=setInterval(logtail,4000);this.textContent='Stop auto';}};
+          document.getElementById('termgo').onclick=async()=>{const r=await api('api/term',{cmd:document.getElementById('termin').value});document.getElementById('termout').textContent=r.ok?(r.out||'(no output)'):'error: '+(r.error||'');};
+          document.getElementById('termin').onkeydown=e=>{if(e.key==='Enter')document.getElementById('termgo').click();};
+          document.getElementById('fwdgo').onclick=()=>{const p=parseInt(document.getElementById('fwdport').value,10);if(p>0&&p<65536)window.open('fwd/'+p+'/','_blank');};
+          document.getElementById('tzgo').onclick=()=>runApi('api/tz',{tz:document.getElementById('tzin').value.trim()});
+          document.getElementById('langgo').onclick=()=>runApi('api/locale',{lang:document.getElementById('langin').value.trim()});
+          document.getElementById('rooton').onclick=()=>{if(confirm('Turn on adb root? Any command becomes allowed in the terminal.'))runApi('api/root',{on:true});};
+          document.getElementById('rootoff').onclick=()=>runApi('api/root',{on:false});
+          // automatic speed test through the real tunnel -> picks a start preset (Auto keeps adapting afterwards)
+          function pickPreset(kbps){return kbps<300?'ultra':kbps<600?'min':kbps<1500?'low':kbps<4000?'med':'high';}
+          async function measure(){try{const t0=performance.now();const r=await fetch('api/speed?bytes=300000&_='+Date.now(),{cache:'no-store'});const b=await r.arrayBuffer();const sec=(performance.now()-t0)/1000;if(!b.byteLength)return null;return Math.round(b.byteLength*8/1000/sec);}catch(e){return null;}}
+          async function autoSpeed(manual){const k=await measure();if(k==null){tmsg('speed test failed');return;}const pr=pickPreset(k);const msg='measured ~'+k+' kbps -> '+pr;
+            if(manual||localStorage.getItem('noautoq')!=='1'){await api('api/preset',{v:pr});}
+            tmsg(msg);const stt=document.getElementById('st');if(stt)stt.textContent=msg;}
+          document.getElementById('remeasure').onclick=()=>autoSpeed(true);
           const forced=new URLSearchParams(location.search).get('mode');
-          login().then(ok=>{if(!ok){st.textContent='Wrong password. Open the link from the app again.';return;}if(forced==='poll'){startPoll();}else startH264();});
+          login().then(ok=>{if(!ok){st.textContent='Wrong password. Open the link from the app again.';return;}if(forced==='poll'){startPoll();}else startH264();setTimeout(()=>autoSpeed(false),4000);});
           </script></body></html>
           PAGEHTML
           cat > /tmp/run.sh <<'RUN'
@@ -1395,7 +2042,7 @@ jobs:
             rm -f "$IMG"
             SIZE=$(cat "$WORK/restore/size")
             set -o pipefail
-            if ! cat "$WORK"/restore/part.* | openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 -pass env:PHONE_PASS | zstd -d -c -T0 | dd of="$IMG" bs=4M conv=sparse 2>/tmp/dd.log; then
+            if ! cat "$WORK"/restore/part.* | openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 -pass env:SAVE_KEY | zstd -d -c -T0 | dd of="$IMG" bs=4M conv=sparse 2>/tmp/dd.log; then
               tail -3 /tmp/dd.log
               SAVE_ENABLED=no
               fail "Restore failed while unpacking the saved phone. The saved copy was not touched."
@@ -1446,11 +2093,19 @@ jobs:
           cat /tmp/scrcpy.log 2>/dev/null | tail -20 || true
           tail -n 30 /tmp/server.log || true
           bash /tmp/publish.sh ready
+          # config.yml from the repo + apk_urls input: preset APKs, time zone, language, GPS, deep link (runs in the background, never blocks the session)
+          (
+            curl -sf -m 20 -H "Authorization: Bearer $GH_PUSH_TOKEN" -H "Accept: application/vnd.github.raw+json" "https://api.github.com/repos/$REPO/contents/config.yml" -o /tmp/config.yml || rm -f /tmp/config.yml
+            python3 /tmp/apply_config.py
+          ) >> /tmp/run.log 2>&1 &
           # keep alive until: timer ends, the app asks for Stop (flag file), or the save deadline nears.
           # Save deadline: the job has a hard limit, so start saving at least ~20 min before it (job timeout 355 min).
           END=$(( RUN_START + MINUTES * 60 ))
           HARD=$(( ${JOB_START:-$RUN_START} + 330 * 60 ))
           [ "$END" -gt "$HARD" ] && END=$HARD
+          echo "$END" > /tmp/session_end
+          IDLE_MIN="${IDLE_MIN:-0}"
+          date +%s > /tmp/last_active
           LAST=0
           CF_BIN=$(ls "${GITHUB_WORKSPACE:-.}/cloudflared" 2>/dev/null || find /home/runner/work -maxdepth 3 -name cloudflared -type f 2>/dev/null | head -1)
           TUN_CHECK=0; TUN_FAILS=0
@@ -1478,6 +2133,25 @@ jobs:
           while [ "$(date +%s)" -lt "$END" ] && [ ! -f /tmp/stop_requested ]; do
             sleep 5
             NOW=$(date +%s)
+            # extend request from the page or the app (+N minutes, never past the job hard limit)
+            if [ -f /tmp/extend_req ]; then
+              EXTRA=$(tr -dc '0-9' < /tmp/extend_req | head -c 4); rm -f /tmp/extend_req
+              if [ -n "$EXTRA" ]; then
+                END=$(( END + EXTRA * 60 )); [ "$END" -gt "$HARD" ] && END=$HARD
+                echo "$END" > /tmp/session_end
+                echo "session extended by $EXTRA min, new end $END"
+                bash /tmp/publish.sh ready "Session extended" || true
+              fi
+            fi
+            # idle stop: nobody used the phone page for IDLE_MIN minutes -> stop and save (saves Actions minutes)
+            if [ "$IDLE_MIN" -gt 0 ] 2>/dev/null; then
+              LA=$(cat /tmp/last_active 2>/dev/null || echo "$NOW")
+              if [ $((NOW - LA)) -ge $((IDLE_MIN * 60)) ]; then
+                echo "idle for $IDLE_MIN min, stopping"
+                touch /tmp/stop_requested
+                break
+              fi
+            fi
             if [ $((NOW - TUN_CHECK)) -ge 45 ]; then
               TUN_CHECK=$NOW
               TURL=$(cat /tmp/tunnel_url 2>/dev/null || true)
@@ -1498,7 +2172,7 @@ jobs:
               bash /tmp/publish.sh ready || true
             fi
           done
-          if [ -f /tmp/stop_requested ]; then echo "stop requested by the app"; else echo "timer ended"; fi
+          if [ -f /tmp/stop_requested ]; then echo "stop requested (app, page or idle)"; else echo "timer ended"; fi
 
           # ------------------------------------------------------------------ save
           if [ "$SAVE_ENABLED" != "yes" ]; then
@@ -1526,20 +2200,21 @@ jobs:
           # Compress + encrypt the emulator data partition, split into <2 GiB parts, upload to a new release,
           # then delete older saves for the same Android version. The old save is only removed after the new one is complete.
           IMG="$1"; API="$2"; WORK="$3"
+          NAME="${PHONE_NAME:-main}"
           OUT="$WORK/save"; rm -rf "$OUT"; mkdir -p "$OUT"
           msg() { echo "$1" > /tmp/save_msg; echo "$1"; }
           prog() { bash /tmp/publish.sh saving "$1" || true; }
           export GH_TOKEN="$GH_PUSH_TOKEN"
           TS=$(date +%s)
-          TAG="phone-save-${API}-${TS}"
+          TAG="phone-save-${API}-${NAME}-${TS}"
           SIZE=$(stat -c %s "$IMG")
           prog "Compressing and encrypting..."
           set -o pipefail
-          if ! zstd -c -T0 -3 "$IMG" | openssl enc -aes-256-cbc -pbkdf2 -iter 100000 -salt -pass env:PHONE_PASS | split -b 1900M -d -a 3 - "$OUT/part."; then
+          if ! zstd -c -T0 -3 "$IMG" | openssl enc -aes-256-cbc -pbkdf2 -iter 100000 -salt -pass env:SAVE_KEY | split -b 1900M -d -a 3 - "$OUT/part."; then
             msg "Compression failed. The previous saved phone, if any, was kept."; exit 1
           fi
           set +o pipefail
-          printf 'phone-ok' | openssl enc -aes-256-cbc -pbkdf2 -iter 100000 -salt -pass env:PHONE_PASS > "$OUT/check.enc"
+          printf 'phone-ok' | openssl enc -aes-256-cbc -pbkdf2 -iter 100000 -salt -pass env:SAVE_KEY > "$OUT/check.enc"
           echo "$SIZE" > "$OUT/size"
           ( cd "$OUT" && sha256sum part.* check.enc size > sha256sums.txt )
           TOTAL=$(du -cb "$OUT"/part.* | tail -1 | cut -f1)
@@ -1547,7 +2222,7 @@ jobs:
           MB=$(( TOTAL / 1048576 ))
           echo "encrypted size: ${MB} MB in ${NPARTS} part(s)"
           BRANCH=$(gh api "repos/$REPO" --jq .default_branch 2>/dev/null || echo main)
-          gh release create "$TAG" --repo "$REPO" --target "$BRANCH" --title "Saved phone Android $API" \
+          gh release create "$TAG" --repo "$REPO" --target "$BRANCH" --title "Saved phone ${NAME} Android $API" \
             --notes "Encrypted phone data (Android API $API, saved $(date -u +%FT%TZ)). Needs the phone password to restore." >/dev/null || { msg "Could not create the release. Previous save kept."; exit 1; }
           N=0
           for f in "$OUT/check.enc" "$OUT/size" "$OUT/sha256sums.txt" "$OUT"/part.*; do
@@ -1564,7 +2239,9 @@ jobs:
             prog "Uploading... $N of $((NPARTS+3)) files"
           done
           # new save is complete: remove older saves for this Android version
-          for old in $(gh release list --repo "$REPO" --limit 100 --json tagName --jq '.[].tagName' | grep "^phone-save-${API}-" | grep -v "^${TAG}$"); do
+          PAT_OLD="^phone-save-${API}-${NAME}-[0-9]+$"
+          [ "$NAME" = "main" ] && PAT_OLD="^phone-save-${API}-(main-)?[0-9]+$"
+          for old in $(gh release list --repo "$REPO" --limit 100 --json tagName --jq '.[].tagName' | grep -E "$PAT_OLD" | grep -v "^${TAG}$"); do
             gh release delete "$old" --repo "$REPO" --cleanup-tag -y >/dev/null 2>&1 || true
           done
           rm -rf "$OUT"
@@ -1578,18 +2255,116 @@ jobs:
           export GH_TOKEN="$GH_PUSH_TOKEN"
           die() { echo "$1" > /tmp/fail_msg; echo "$1"; bash /tmp/publish.sh failed "$1" || true; exit 1; }
           bash /tmp/publish.sh restoring "Downloading the saved phone..." || true
-          TAG=$(gh release list --repo "$REPO" --limit 100 --json tagName --jq '.[].tagName' | grep "^phone-save-${ANDROID_API}-" | sort -t- -k4 -n | tail -1)
-          [ -n "$TAG" ] || die "No saved phone found for Android ${ANDROID_API}. Start fresh or pick the version you saved."
+          NAME="${PHONE_NAME:-main}"
+          PAT_OLD="^phone-save-${ANDROID_API}-${NAME}-[0-9]+$"
+          [ "$NAME" = "main" ] && PAT_OLD="^phone-save-${ANDROID_API}-(main-)?[0-9]+$"
+          TAG=$(gh release list --repo "$REPO" --limit 100 --json tagName --jq '.[].tagName' | grep -E "$PAT_OLD" | awk -F- '{print $NF" "$0}' | sort -n | tail -1 | cut -d' ' -f2)
+          [ -n "$TAG" ] || die "No saved phone "${NAME}" found for Android ${ANDROID_API}. Start fresh or pick the version you saved."
           echo "restoring from $TAG"
           D="$WORK/restore"; rm -rf "$D"; mkdir -p "$D"
           gh release download "$TAG" --repo "$REPO" --dir "$D" || die "Download of the saved phone failed."
           ( cd "$D" && sha256sum -c sha256sums.txt >/dev/null 2>&1 ) || die "The saved phone is incomplete or corrupted (checksum mismatch)."
-          if [ "$(openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 -pass env:PHONE_PASS -in "$D/check.enc" 2>/dev/null)" != "phone-ok" ]; then
+          if [ "$(openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 -pass env:SAVE_KEY -in "$D/check.enc" 2>/dev/null)" != "phone-ok" ]; then
             die "Wrong password for the saved phone. Use the same password you used when it was saved."
           fi
           touch "$D/ok"
           echo "download ok: $(du -sh "$D" | cut -f1)"
           RESTSH
+          cat > /tmp/apply_config.py <<'CFGPY'
+          #!/usr/bin/env python3
+          """Applies config.yml (from the runner repo) and the apk_urls input to the running phone server.
+          Supported keys (simple 'key: value' lines, '#' comments, lists as '- item'):
+            apk_urls:   list of https:// links to APKs installed automatically at start
+            timezone:   e.g. Africa/Casablanca
+            language:   e.g. ar-MA (best effort)
+            geo:        lat,lon
+            deeplink:   one https:// or app link opened at the end
+          """
+          import json, os, re, sys, urllib.request
+
+
+          def parse(text):
+              out, key = {}, None
+              for raw in text.splitlines():
+                  line = raw.split(" #")[0].rstrip()
+                  if not line.strip() or line.lstrip().startswith("#"):
+                      continue
+                  m = re.match(r"^\s*-\s+(.*)$", line)
+                  if m and key:
+                      out.setdefault(key, [])
+                      if isinstance(out[key], list):
+                          out[key].append(m.group(1).strip().strip("'\""))
+                      continue
+                  m = re.match(r"^([A-Za-z_]+)\s*:\s*(.*)$", line)
+                  if m:
+                      key = m.group(1).lower()
+                      v = m.group(2).strip().strip("'\"")
+                      out[key] = v if v else []
+              return out
+
+
+          def split_urls(s):
+              return [u for u in re.split(r"[\s,]+", s or "") if u.startswith("https://")]
+
+
+          def plan(cfg, input_urls):
+              """List of (endpoint, json) calls, in order."""
+              calls = []
+              urls = list(cfg.get("apk_urls") or []) if isinstance(cfg.get("apk_urls"), list) else split_urls(cfg.get("apk_urls") or "")
+              urls += split_urls(input_urls)
+              seen = []
+              for u in urls:
+                  if u.startswith("https://") and u not in seen:
+                      seen.append(u)
+              for u in seen:
+                  calls.append(("api/install_url", {"url": u}))
+              if isinstance(cfg.get("timezone"), str) and cfg["timezone"]:
+                  calls.append(("api/tz", {"tz": cfg["timezone"]}))
+              if isinstance(cfg.get("language"), str) and cfg["language"]:
+                  calls.append(("api/locale", {"lang": cfg["language"]}))
+              g = cfg.get("geo")
+              if isinstance(g, str) and "," in g:
+                  try:
+                      la, lo = [float(x) for x in g.split(",")[:2]]
+                      calls.append(("api/geo", {"lat": la, "lon": lo}))
+                  except ValueError:
+                      pass
+              if isinstance(cfg.get("deeplink"), str) and cfg["deeplink"]:
+                  calls.append(("api/deeplink", {"url": cfg["deeplink"]}))
+              return calls
+
+
+          def post(base, path, data, cookie=None):
+              req = urllib.request.Request(base + "/" + path, data=json.dumps(data).encode(), headers={"Content-Type": "application/json"})
+              if cookie:
+                  req.add_header("Cookie", cookie)
+              with urllib.request.urlopen(req, timeout=300) as r:
+                  return r.read().decode("utf-8", "replace"), r.headers.get("Set-Cookie")
+
+
+          def main():
+              base = "http://localhost:8080"
+              cfg = {}
+              p = os.environ.get("CFG_FILE", "/tmp/config.yml")
+              if os.path.exists(p):
+                  cfg = parse(open(p, errors="replace").read())
+              calls = plan(cfg, os.environ.get("APK_URLS", ""))
+              if not calls:
+                  print("apply_config: nothing to apply")
+                  return
+              _, ck = post(base, "api/login", {"t": os.environ.get("PHONE_PASS", "")})
+              cookie = (ck or "").split(";")[0]
+              for path, data in calls:
+                  try:
+                      out, _ = post(base, path, data, cookie)
+                      print("apply_config:", path, out[:150])
+                  except Exception as e:
+                      print("apply_config:", path, "FAILED", str(e)[:150])
+
+
+          if __name__ == "__main__":
+              main()
+          CFGPY
           chmod +x /tmp/publish.sh /tmp/run.sh /tmp/save_phone.sh /tmp/restore_dl.sh
       - name: Enable KVM
         run: |
@@ -1656,10 +2431,11 @@ jobs:
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: ${{ inputs.android || 36 }}
-          target: google_apis_playstore
+          target: ${{ inputs.target || 'google_apis_playstore' }}
           arch: x86_64
-          profile: pixel_5
-          ram-size: 3072M
+          profile: ${{ inputs.profile || 'pixel_5' }}
+          ram-size: ${{ inputs.ram || '3072' }}M
+          cores: ${{ inputs.cores || '2' }}
           disable-animations: true
           emulator-options: -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect
           script: bash /tmp/run.sh
