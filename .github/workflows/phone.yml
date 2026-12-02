@@ -151,9 +151,9 @@ jobs:
           # size = long side in px, bps = encoder bit rate, fps = max fps, gop = keyframe interval in seconds,
           # cbr = constant bit rate mode (keeps a strict cap on weak links)
           LEVELS = [
-              {"id": "ultra", "name": "Ultra-low", "size": 360, "bps": 100_000, "fps": 10, "gop": 3, "cbr": True, "mw": 240, "jq": 28},
-              {"id": "min",  "name": "Min",    "size": 480,  "bps": 200_000,   "fps": 10, "gop": 2, "cbr": True,  "mw": 320, "jq": 35},
-              {"id": "low",  "name": "Low",    "size": 640,  "bps": 400_000,   "fps": 15, "gop": 2, "cbr": True,  "mw": 400, "jq": 45},
+              {"id": "ultra", "name": "Ultra-low", "size": 360, "bps": 100_000, "fps": 10, "gop": 3, "cbr": False, "mw": 240, "jq": 28},
+              {"id": "min",  "name": "Min",    "size": 480,  "bps": 200_000,   "fps": 10, "gop": 2, "cbr": False,  "mw": 320, "jq": 35},
+              {"id": "low",  "name": "Low",    "size": 640,  "bps": 400_000,   "fps": 15, "gop": 2, "cbr": False,  "mw": 400, "jq": 45},
               {"id": "med",  "name": "Medium", "size": 800,  "bps": 900_000,   "fps": 20, "gop": 1, "cbr": False, "mw": 540, "jq": 55},
               {"id": "high", "name": "High",   "size": 1024, "bps": 2_500_000, "fps": 30, "gop": 1, "cbr": False, "mw": 720, "jq": 65},
           ]
@@ -349,6 +349,10 @@ jobs:
               if not sources.get("pushed"):
                   adb("push", SCRCPY_JAR, "/data/local/tmp/scrcpy-server.jar", timeout=60)
                   sources["pushed"] = True
+              try:
+                  adb("shell", "input", "keyevent", "224", timeout=5)      # v15.1: wake the screen so the first frame is not black
+              except Exception:
+                  pass
               adb("shell", "pkill", "-f", "com.genymobile.scrcpy.Server", timeout=5)   # a leftover server would hold the socket
               adb("forward", "--remove", f"tcp:{SCRCPY_PORT}", timeout=5)
               opts = f"i-frame-interval:int={L['gop']},profile:int=1,level:int=512"
@@ -1005,6 +1009,9 @@ jobs:
                               pass
                       if not cfg["auto"] or hub.restarting or now - adapt["last_change"] < 5:
                           continue
+                      if now - adapt.setdefault("t0", now) < 30 or hub.frames < 30:
+                          adapt["bad_ticks"] = 0       # v15.1: no auto-down during startup (it thrashed restarts and left a black screen)
+                          continue
                       qd = adapt["qd"]
                       bad = dropped or (qd is not None and qd > 0.7)
                       if bad:
@@ -1012,7 +1019,7 @@ jobs:
                           adapt["good_since"] = now
                           if adapt["bad_ticks"] >= 2 or (qd or 0) > 2.0 or dropped:
                               adapt["bad_ticks"] = 0
-                              if cfg["level"] > 0:
+                              if cfg["level"] > 1:      # v15.1: auto never goes below Min (Ultra is manual only)
                                   if now - adapt["last_up"] < 45:      # the upgrade did not hold: wait longer before trying again
                                       adapt["up_wait"] = min(adapt["up_wait"] * 2, 600)
                                   adapt["last_change"] = now
