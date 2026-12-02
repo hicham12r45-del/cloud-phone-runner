@@ -1,0 +1,165 @@
+name: proxy
+on:
+  workflow_dispatch:
+    inputs:
+      password:
+        description: "Proxy password"
+        required: true
+      minutes:
+        description: "Minutes to keep alive"
+        default: "20"
+      nonce:
+        description: "Launch id from the app"
+        required: true
+permissions:
+  contents: write
+env:
+  GH_PUSH_TOKEN: ${{ github.token }}
+  REPO: ${{ github.repository }}
+  RUN_ID: ${{ github.run_id }}
+  NONCE: ${{ inputs.nonce }}
+  MINUTES: ${{ inputs.minutes }}
+  SOCKS_PASS: ${{ inputs.password }}
+jobs:
+  proxy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Mask password
+        run: echo "::add-mask::$SOCKS_PASS"
+      - name: Write files
+        run: |
+          cat > /tmp/publish.sh <<'PUB'
+          #!/bin/bash
+          STATE="$1"; MSG="${2:-}"
+          MSG=$(printf '%s' "$MSG" | tr -d '"\\' | tr '\n' ' ' | head -c 300)
+          URL=$(cat /tmp/tunnel_url 2>/dev/null || true)
+          rm -rf /tmp/st && mkdir -p /tmp/st && cd /tmp/st || exit 1
+          git init -q
+          git checkout -q -b phone-status
+          printf '{"state":"%s","url":"%s","run_id":%s,"nonce":"%s","msg":"%s"}\n' "$STATE" "$URL" "$RUN_ID" "$NONCE" "$MSG" > status.json
+          git add status.json
+          git -c user.name=bot -c user.email=bot@users.noreply.github.com commit -q -m "status $STATE"
+          git push -q -f "https://x-access-token:${GH_PUSH_TOKEN}@github.com/${REPO}.git" phone-status
+          PUB
+          cat > /tmp/socks_server.py <<'SOCKSPY'
+          #!/usr/bin/env python3
+          """Tiny SOCKS5 server (CONNECT only, username/password auth). Stdlib only."""
+          import asyncio, hmac, os, struct, sys
+
+          USER = os.environ.get("SOCKS_USER", "phone").encode()
+          PASS = os.environ.get("SOCKS_PASS", "").encode()
+          HOST = os.environ.get("SOCKS_HOST", "127.0.0.1")
+          PORT = int(os.environ.get("SOCKS_PORT", "1080"))
+
+          async def pipe(r, w):
+              try:
+                  while True:
+                      d = await r.read(65536)
+                      if not d:
+                          break
+                      w.write(d)
+                      await w.drain()
+              except Exception:
+                  pass
+              finally:
+                  try:
+                      w.close()
+                  except Exception:
+                      pass
+
+          async def handle(r, w):
+              try:
+                  ver, n = struct.unpack("!BB", await r.readexactly(2))
+                  methods = await r.readexactly(n)
+                  if ver != 5 or 2 not in methods:
+                      w.write(b"\x05\xff"); await w.drain(); return w.close()
+                  w.write(b"\x05\x02"); await w.drain()
+                  v, ul = struct.unpack("!BB", await r.readexactly(2))
+                  u = await r.readexactly(ul)
+                  pl = (await r.readexactly(1))[0]
+                  p = await r.readexactly(pl)
+                  if not (hmac.compare_digest(u, USER) and hmac.compare_digest(p, PASS)):
+                      w.write(b"\x01\x01"); await w.drain(); return w.close()
+                  w.write(b"\x01\x00"); await w.drain()
+                  ver, cmd, _, atyp = struct.unpack("!BBBB", await r.readexactly(4))
+                  if atyp == 1:
+                      import socket
+                      host = socket.inet_ntoa(await r.readexactly(4))
+                  elif atyp == 3:
+                      host = (await r.readexactly((await r.readexactly(1))[0])).decode()
+                  elif atyp == 4:
+                      import socket
+                      host = socket.inet_ntop(socket.AF_INET6, await r.readexactly(16))
+                  else:
+                      w.write(b"\x05\x08\x00\x01" + bytes(6)); await w.drain(); return w.close()
+                  port = struct.unpack("!H", await r.readexactly(2))[0]
+                  if cmd != 1:
+                      w.write(b"\x05\x07\x00\x01" + bytes(6)); await w.drain(); return w.close()
+                  try:
+                      rr, ww = await asyncio.wait_for(asyncio.open_connection(host, port), 15)
+                  except Exception:
+                      w.write(b"\x05\x05\x00\x01" + bytes(6)); await w.drain(); return w.close()
+                  w.write(b"\x05\x00\x00\x01" + bytes(6)); await w.drain()
+                  await asyncio.gather(pipe(r, ww), pipe(rr, w))
+              except Exception:
+                  try:
+                      w.close()
+                  except Exception:
+                      pass
+
+          async def main():
+              if not PASS:
+                  sys.exit("SOCKS_PASS required")
+              s = await asyncio.start_server(handle, HOST, PORT)
+              print("socks5 listening on", HOST, PORT, flush=True)
+              async with s:
+                  await s.serve_forever()
+
+          asyncio.run(main())
+          SOCKSPY
+          chmod +x /tmp/publish.sh
+      - name: Start SOCKS5 server
+        run: |
+          nohup python3 /tmp/socks_server.py > /tmp/socks.log 2>&1 &
+          sleep 2
+          cat /tmp/socks.log
+      - name: Install cloudflared
+        run: |
+          curl -fsSL -o cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          chmod +x cloudflared
+      - name: Start tunnel
+        run: |
+          URL=""
+          for ATTEMPT in 1 2 3; do
+            echo "Starting Cloudflare quick tunnel (attempt $ATTEMPT/3)..."
+            pkill -x cloudflared 2>/dev/null || true
+            sleep 1
+            : > /tmp/cf.log
+            nohup ./cloudflared tunnel --no-autoupdate --url tcp://localhost:1080 > /tmp/cf.log 2>&1 &
+            CF_PID=$!
+            for i in $(seq 1 45); do
+              URL=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' /tmp/cf.log | head -1 || true)
+              if [ -n "$URL" ]; then break; fi
+              kill -0 "$CF_PID" 2>/dev/null || break
+              sleep 1
+            done
+            if [ -n "$URL" ]; then echo "$URL" > /tmp/tunnel_url; break; fi
+          done
+          if [ -z "$URL" ]; then
+            tail -n 40 /tmp/cf.log || true
+            bash /tmp/publish.sh failed "Cloudflare tunnel failed after 3 attempts." || true
+            exit 1
+          fi
+          echo "tunnel up"
+      - name: Publish ready
+        run: bash /tmp/publish.sh ready "SOCKS proxy ready"
+      - name: Keep alive
+        run: |
+          END=$(( $(date +%s) + MINUTES * 60 ))
+          while [ "$(date +%s)" -lt "$END" ]; do
+            pgrep -f socks_server.py >/dev/null || { bash /tmp/publish.sh failed "SOCKS server stopped." || true; exit 1; }
+            pgrep -x cloudflared >/dev/null || { bash /tmp/publish.sh failed "Tunnel stopped." || true; exit 1; }
+            sleep 15
+          done
+          bash /tmp/publish.sh ended "Proxy time is over." || true
