@@ -1,0 +1,50 @@
+name: smoke
+on:
+  workflow_dispatch:
+    inputs:
+      versions:
+        description: "Android API levels, comma separated"
+        default: "34,35,36"
+permissions:
+  contents: read
+jobs:
+  prep:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - id: m
+        env:
+          V: ${{ inputs.versions }}
+        run: |
+          API=$(echo "$V" | tr -d ' ' | tr -cd '0-9,' | sed 's/,/","/g')
+          echo "matrix={\"api\":[\"$API\"]}" >> "$GITHUB_OUTPUT"
+  test:
+    needs: prep
+    name: Android API ${{ matrix.api }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prep.outputs.matrix) }}
+    steps:
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Boot the emulator and check it
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api }}
+          target: google_apis_playstore
+          arch: x86_64
+          profile: pixel_5
+          ram-size: 3072M
+          disable-animations: true
+          emulator-options: -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect
+          script: |
+            test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = "1"
+            adb shell getprop ro.build.version.sdk
+            adb exec-out screencap -p > /tmp/shot.png && test "$(stat -c %s /tmp/shot.png)" -gt 2000
+            adb shell pm list packages | grep com.android.settings
