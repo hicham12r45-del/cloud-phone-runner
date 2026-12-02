@@ -19,6 +19,12 @@ on:
           - "36"
           - "35"
           - "34"
+      restore:
+        description: "Restore the saved phone for this Android version (yes/no)"
+        default: "no"
+      save:
+        description: "Save the phone when it stops (yes/no)"
+        default: "yes"
 permissions:
   contents: write
 env:
@@ -28,24 +34,31 @@ env:
   GH_PUSH_TOKEN: ${{ github.token }}
   REPO: ${{ github.repository }}
   RUN_ID: ${{ github.run_id }}
+  ANDROID_API: ${{ inputs.android || '36' }}
+  RESTORE_PHONE: ${{ inputs.restore || 'no' }}
+  SAVE_PHONE: ${{ inputs.save || 'yes' }}
 jobs:
   phone:
     runs-on: ubuntu-latest
     timeout-minutes: 355
     steps:
       - name: Mask password
-        run: echo "::add-mask::$PHONE_PASS"
+        run: |
+          echo "::add-mask::$PHONE_PASS"
+          echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
       - name: Write helper scripts
         run: |
           cat > /tmp/publish.sh <<'PUB'
           #!/bin/bash
           # usage: publish.sh STATE  (reads /tmp/tunnel_url if present)
           STATE="$1"
+          MSG="${2:-}"
+          MSG=$(printf '%s' "$MSG" | tr -d '"\\' | tr '\n' ' ' | head -c 300)
           URL=$(cat /tmp/tunnel_url 2>/dev/null || true)
           rm -rf /tmp/st && mkdir -p /tmp/st && cd /tmp/st || exit 1
           git init -q
           git checkout -q -b phone-status
-          printf '{"state":"%s","url":"%s","run_id":%s,"nonce":"%s"}\n' "$STATE" "$URL" "$RUN_ID" "$NONCE" > status.json
+          printf '{"state":"%s","url":"%s","run_id":%s,"nonce":"%s","msg":"%s"}\n' "$STATE" "$URL" "$RUN_ID" "$NONCE" "$MSG" > status.json
           git add status.json
           if [ -f /tmp/shot.png ]; then cp /tmp/shot.png shot.png; git add shot.png; fi
           if [ -f /tmp/server.log ]; then tail -n 60 /tmp/server.log > server.log; git add server.log; fi
@@ -1059,6 +1072,10 @@ jobs:
                           type_text(str(d["text"]))
                       elif p == "/api/app":
                           open_app(d["name"], d.get("pkg"))
+                      elif p == "/api/stop":
+                          # graceful stop: run.sh sees this flag, shuts the emulator down cleanly and saves the phone
+                          open("/tmp/stop_requested", "w").write(str(time.time()))
+                          log("stop requested")
                       else:
                           raise KeyError(p)
                       self.send(200, b'{"ok":true}', "application/json")
@@ -1074,7 +1091,7 @@ jobs:
           if __name__ == "__main__":
               if not TOKEN:
                   log("WARNING: PHONE_TOKEN not set, no auth")
-              log("phone_server v8 starting, port", PORT, "source pref", SOURCE_PREF)
+              log("phone_server v10 starting, port", PORT, "source pref", SOURCE_PREF)
               refresh_size()
               log("screen size", dev)
               threading.Thread(target=source_loop, daemon=True).start()
@@ -1285,7 +1302,65 @@ jobs:
           # Runs inside the emulator-runner step after the emulator booted.
           exec > >(tee -a /tmp/run.log) 2>&1
           echo "run.sh started $(date)"
-          adb devices
+          RUN_START=$(date +%s)
+          API="${ANDROID_API:-36}"
+          EMU_OPTS="-no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect"
+          WORK=/mnt/phonesave
+          sudo mkdir -p "$WORK" 2>/dev/null && sudo chown "$(id -u):$(id -g)" "$WORK" 2>/dev/null || { WORK=/tmp/phonesave; mkdir -p "$WORK"; }
+          SAVE_ENABLED="${SAVE_PHONE:-yes}"
+          fail() { echo "$1" > /tmp/fail_msg; echo "FATAL: $1"; bash /tmp/publish.sh failed "$1" || true; exit 1; }
+
+          find_img() { find "$HOME/.android/avd" -name userdata-qemu.img 2>/dev/null | head -1; }
+
+          wait_boot() {
+            adb wait-for-device
+            for i in $(seq 1 120); do [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ] && return 0; sleep 2; done
+            return 1
+          }
+
+          emu_running() { pgrep -f qemu-system >/dev/null 2>&1; }
+
+          shutdown_emulator() {
+            # clean power off so Android unmounts /data properly, then fall back to the emulator console
+            adb shell sync >/dev/null 2>&1 || true
+            adb shell reboot -p >/dev/null 2>&1 || true
+            for i in $(seq 1 60); do emu_running || return 0; sleep 2; done
+            echo "power off did not finish, using emu kill"
+            adb emu kill >/dev/null 2>&1 || true
+            for i in $(seq 1 45); do emu_running || return 0; sleep 2; done
+            pkill -9 -f 'qemu-system' || true
+            sleep 3
+          }
+
+          # ------------------------------------------------------------------ restore
+          if [ "${RESTORE_PHONE:-no}" = "yes" ]; then
+            bash /tmp/publish.sh restoring "Restoring the saved phone..." || true
+            [ -f "$WORK/restore/ok" ] || fail "Saved phone was not downloaded"
+            IMG=$(find_img)
+            [ -n "$IMG" ] || fail "Could not find the emulator data image"
+            echo "restoring into $IMG"
+            wait_boot || true
+            shutdown_emulator
+            rm -f "$IMG"
+            SIZE=$(cat "$WORK/restore/size")
+            set -o pipefail
+            if ! cat "$WORK"/restore/part.* | openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 -pass env:PHONE_PASS | zstd -d -c -T0 | dd of="$IMG" bs=4M conv=sparse 2>/tmp/dd.log; then
+              tail -3 /tmp/dd.log
+              SAVE_ENABLED=no
+              fail "Restore failed while unpacking the saved phone. The saved copy was not touched."
+            fi
+            set +o pipefail
+            truncate -s "$SIZE" "$IMG"
+            rm -rf "$WORK/restore"
+            ls -ls "$IMG"
+            EMU="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/emulator/emulator"; [ -x "$EMU" ] || EMU=$(command -v emulator)
+            AVDNAME=$(basename "$(dirname "$IMG")" .avd)
+            nohup "$EMU" -avd "$AVDNAME" $EMU_OPTS > /tmp/emulator2.log 2>&1 &
+            sleep 5
+            wait_boot || { tail -20 /tmp/emulator2.log; SAVE_ENABLED=no; fail "The restored phone did not boot. The saved copy was not touched."; }
+            echo "restored phone booted"
+          fi
+
           adb wait-for-device
           for i in $(seq 1 60); do [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = "1" ] && break; sleep 2; done
           adb shell input keyevent 82 || true
@@ -1320,15 +1395,114 @@ jobs:
           cat /tmp/scrcpy.log 2>/dev/null | tail -20 || true
           tail -n 30 /tmp/server.log || true
           bash /tmp/publish.sh ready
-          # keep alive; refresh logs and screenshot on the status branch every 3 minutes for diagnosis
-          END=$(( $(date +%s) + MINUTES * 60 ))
-          while [ "$(date +%s)" -lt "$END" ]; do
-            sleep 180
-            adb exec-out screencap -p > /tmp/shot.png 2>/dev/null || true
-            bash /tmp/publish.sh ready || true
+          # keep alive until: timer ends, the app asks for Stop (flag file), or the save deadline nears.
+          # Save deadline: the job has a hard limit, so start saving at least ~20 min before it (job timeout 355 min).
+          END=$(( RUN_START + MINUTES * 60 ))
+          HARD=$(( ${JOB_START:-$RUN_START} + 330 * 60 ))
+          [ "$END" -gt "$HARD" ] && END=$HARD
+          LAST=0
+          while [ "$(date +%s)" -lt "$END" ] && [ ! -f /tmp/stop_requested ]; do
+            sleep 5
+            NOW=$(date +%s)
+            if [ $((NOW - LAST)) -ge 180 ]; then
+              LAST=$NOW
+              adb exec-out screencap -p > /tmp/shot.png 2>/dev/null || true
+              bash /tmp/publish.sh ready || true
+            fi
           done
+          if [ -f /tmp/stop_requested ]; then echo "stop requested by the app"; else echo "timer ended"; fi
+
+          # ------------------------------------------------------------------ save
+          if [ "$SAVE_ENABLED" != "yes" ]; then
+            bash /tmp/publish.sh ended "Phone stopped (not saved)." || true
+            shutdown_emulator
+            exit 0
+          fi
+          bash /tmp/publish.sh saving "Shutting the phone down cleanly..." || true
+          shutdown_emulator
+          IMG=$(find_img)
+          if [ -z "$IMG" ]; then
+            bash /tmp/publish.sh save_failed "Could not find the data image, nothing was saved." || true
+            exit 0
+          fi
+          ls -ls "$IMG"
+          if ! bash /tmp/save_phone.sh "$IMG" "$API" "$WORK"; then
+            bash /tmp/publish.sh save_failed "$(cat /tmp/save_msg 2>/dev/null || echo 'Saving failed. The previous saved phone, if any, was kept.')" || true
+            exit 0
+          fi
+          bash /tmp/publish.sh saved "Phone saved. $(cat /tmp/save_msg 2>/dev/null)" || true
           RUN
-          chmod +x /tmp/publish.sh /tmp/run.sh
+          cat > /tmp/save_phone.sh <<'SAVESH'
+          #!/bin/bash
+          # usage: save_phone.sh IMG API WORKDIR
+          # Compress + encrypt the emulator data partition, split into <2 GiB parts, upload to a new release,
+          # then delete older saves for the same Android version. The old save is only removed after the new one is complete.
+          IMG="$1"; API="$2"; WORK="$3"
+          OUT="$WORK/save"; rm -rf "$OUT"; mkdir -p "$OUT"
+          msg() { echo "$1" > /tmp/save_msg; echo "$1"; }
+          prog() { bash /tmp/publish.sh saving "$1" || true; }
+          export GH_TOKEN="$GH_PUSH_TOKEN"
+          TS=$(date +%s)
+          TAG="phone-save-${API}-${TS}"
+          SIZE=$(stat -c %s "$IMG")
+          prog "Compressing and encrypting..."
+          set -o pipefail
+          if ! zstd -c -T0 -3 "$IMG" | openssl enc -aes-256-cbc -pbkdf2 -iter 100000 -salt -pass env:PHONE_PASS | split -b 1900M -d -a 3 - "$OUT/part."; then
+            msg "Compression failed. The previous saved phone, if any, was kept."; exit 1
+          fi
+          set +o pipefail
+          printf 'phone-ok' | openssl enc -aes-256-cbc -pbkdf2 -iter 100000 -salt -pass env:PHONE_PASS > "$OUT/check.enc"
+          echo "$SIZE" > "$OUT/size"
+          ( cd "$OUT" && sha256sum part.* check.enc size > sha256sums.txt )
+          TOTAL=$(du -cb "$OUT"/part.* | tail -1 | cut -f1)
+          NPARTS=$(ls "$OUT"/part.* | wc -l)
+          MB=$(( TOTAL / 1048576 ))
+          echo "encrypted size: ${MB} MB in ${NPARTS} part(s)"
+          BRANCH=$(gh api "repos/$REPO" --jq .default_branch 2>/dev/null || echo main)
+          gh release create "$TAG" --repo "$REPO" --target "$BRANCH" --title "Saved phone Android $API" \
+            --notes "Encrypted phone data (Android API $API, saved $(date -u +%FT%TZ)). Needs the phone password to restore." >/dev/null || { msg "Could not create the release. Previous save kept."; exit 1; }
+          N=0
+          for f in "$OUT/check.enc" "$OUT/size" "$OUT/sha256sums.txt" "$OUT"/part.*; do
+            N=$((N+1))
+            ok=0
+            for try in 1 2 3 4; do
+              if gh release upload "$TAG" "$f" --repo "$REPO" --clobber >/dev/null 2>&1; then ok=1; break; fi
+              sleep 5
+            done
+            if [ "$ok" != 1 ]; then
+              gh release delete "$TAG" --repo "$REPO" --cleanup-tag -y >/dev/null 2>&1 || true
+              msg "Upload failed ($(basename "$f")). Previous save kept."; exit 1
+            fi
+            prog "Uploading... $N of $((NPARTS+3)) files"
+          done
+          # new save is complete: remove older saves for this Android version
+          for old in $(gh release list --repo "$REPO" --limit 100 --json tagName --jq '.[].tagName' | grep "^phone-save-${API}-" | grep -v "^${TAG}$"); do
+            gh release delete "$old" --repo "$REPO" --cleanup-tag -y >/dev/null 2>&1 || true
+          done
+          rm -rf "$OUT"
+          msg "Saved ${MB} MB (Android $API)."
+          SAVESH
+          cat > /tmp/restore_dl.sh <<'RESTSH'
+          #!/bin/bash
+          # Pre-boot step: find the newest saved phone for this Android version, download and verify it. Unpacking happens in run.sh.
+          WORK=/mnt/phonesave
+          sudo mkdir -p "$WORK" 2>/dev/null && sudo chown "$(id -u):$(id -g)" "$WORK" 2>/dev/null || { WORK=/tmp/phonesave; mkdir -p "$WORK"; }
+          export GH_TOKEN="$GH_PUSH_TOKEN"
+          die() { echo "$1" > /tmp/fail_msg; echo "$1"; bash /tmp/publish.sh failed "$1" || true; exit 1; }
+          bash /tmp/publish.sh restoring "Downloading the saved phone..." || true
+          TAG=$(gh release list --repo "$REPO" --limit 100 --json tagName --jq '.[].tagName' | grep "^phone-save-${ANDROID_API}-" | sort -t- -k4 -n | tail -1)
+          [ -n "$TAG" ] || die "No saved phone found for Android ${ANDROID_API}. Start fresh or pick the version you saved."
+          echo "restoring from $TAG"
+          D="$WORK/restore"; rm -rf "$D"; mkdir -p "$D"
+          gh release download "$TAG" --repo "$REPO" --dir "$D" || die "Download of the saved phone failed."
+          ( cd "$D" && sha256sum -c sha256sums.txt >/dev/null 2>&1 ) || die "The saved phone is incomplete or corrupted (checksum mismatch)."
+          if [ "$(openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 -pass env:PHONE_PASS -in "$D/check.enc" 2>/dev/null)" != "phone-ok" ]; then
+            die "Wrong password for the saved phone. Use the same password you used when it was saved."
+          fi
+          touch "$D/ok"
+          echo "download ok: $(du -sh "$D" | cut -f1)"
+          RESTSH
+          chmod +x /tmp/publish.sh /tmp/run.sh /tmp/save_phone.sh /tmp/restore_dl.sh
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -1337,7 +1511,7 @@ jobs:
       - name: Install tunnel, Pillow and scrcpy-server
         run: |
           sudo apt-get update
-          sudo apt-get install -y python3-pil
+          sudo apt-get install -y python3-pil zstd
           curl -fsSL -o cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
           chmod +x cloudflared
           # scrcpy-server 3.3.4 powers the H.264 stream. If this download fails the server falls back to adb screenrecord.
@@ -1357,6 +1531,9 @@ jobs:
           test -n "$URL"
       - name: Publish booting status
         run: bash /tmp/publish.sh booting
+      - name: Download saved phone
+        if: ${{ inputs.restore == 'yes' }}
+        run: bash /tmp/restore_dl.sh
       - name: Run emulator (Google Play image)
         uses: reactivecircus/android-emulator-runner@v2
         with:
@@ -1370,4 +1547,4 @@ jobs:
           script: bash /tmp/run.sh
       - name: Publish failure status
         if: failure()
-        run: bash /tmp/publish.sh failed
+        run: bash /tmp/publish.sh failed "$(cat /tmp/fail_msg 2>/dev/null)"
