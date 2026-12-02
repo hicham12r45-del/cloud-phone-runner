@@ -65,6 +65,26 @@ jobs:
           if [ -f /tmp/scrcpy.log ]; then tail -n 30 /tmp/scrcpy.log > scrcpy.log; git add scrcpy.log; fi
           if [ -f /tmp/diag.log ]; then tail -n 40 /tmp/diag.log > diag.log; git add diag.log; fi
           if [ -f /tmp/run.log ]; then tail -n 60 /tmp/run.log > run.log; git add run.log; fi
+          # remove the phone password (raw and URL-encoded) from every text file before it is pushed to the public branch
+          python3 - <<'SCRUB'
+          import os, glob, urllib.parse
+          pw = os.environ.get("PHONE_PASS", "")
+          if len(pw) >= 4:
+              pats = {pw, urllib.parse.quote(pw, safe=""), urllib.parse.quote_plus(pw)}
+              for f in glob.glob("/tmp/st/*"):
+                  if f.endswith(".png"):
+                      continue
+                  try:
+                      t = open(f, errors="replace").read()
+                  except Exception:
+                      continue
+                  n = t
+                  for p in sorted(pats, key=len, reverse=True):
+                      n = n.replace(p, "***")
+                  if n != t:
+                      open(f, "w").write(n)
+          SCRUB
+          git add -A
           git -c user.name=bot -c user.email=bot@users.noreply.github.com commit -q -m "status $STATE"
           git push -q -f "https://x-access-token:${GH_PUSH_TOKEN}@github.com/${REPO}.git" phone-status
           PUB
@@ -93,12 +113,13 @@ jobs:
           # size = long side in px, bps = encoder bit rate, fps = max fps, gop = keyframe interval in seconds,
           # cbr = constant bit rate mode (keeps a strict cap on weak links)
           LEVELS = [
+              {"id": "ultra", "name": "Ultra-low", "size": 360, "bps": 100_000, "fps": 10, "gop": 3, "cbr": True, "mw": 240, "jq": 28},
               {"id": "min",  "name": "Min",    "size": 480,  "bps": 200_000,   "fps": 10, "gop": 2, "cbr": True,  "mw": 320, "jq": 35},
               {"id": "low",  "name": "Low",    "size": 640,  "bps": 400_000,   "fps": 15, "gop": 2, "cbr": True,  "mw": 400, "jq": 45},
               {"id": "med",  "name": "Medium", "size": 800,  "bps": 900_000,   "fps": 20, "gop": 1, "cbr": False, "mw": 540, "jq": 55},
               {"id": "high", "name": "High",   "size": 1024, "bps": 2_500_000, "fps": 30, "gop": 1, "cbr": False, "mw": 720, "jq": 65},
           ]
-          DEFAULT_LEVEL = int(os.environ.get("START_LEVEL", "1"))
+          DEFAULT_LEVEL = int(os.environ.get("START_LEVEL", "2"))  # index 2 = low (ultra and min sit below it)
           cfg = {"level": DEFAULT_LEVEL, "auto": True, "variant": 0}
           cfg_lock = threading.Lock()
 
@@ -1006,12 +1027,15 @@ jobs:
                   qs = parse_qs(u.query)
                   if u.path == "/health":
                       return self.send(200, b"ok")
-                  if not self.authed(qs):
+                  if u.path == "/api/whoami":
+                      return self.send(200 if self.authed(qs) else 401, b"ok" if self.authed(qs) else b"unauthorized")
+                  page_open = u.path in ("/", "/index.html")  # the page itself holds no secret; it logs in with the password from the URL fragment
+                  if not page_open and not self.authed(qs):
                       return self.send(401, b"unauthorized")
                   if u.path in ("/", "/index.html"):
                       body = PAGE.encode()
                       extra = {}
-                      if TOKEN and qs.get("t"):
+                      if TOKEN and qs.get("t") and self.authed(qs):
                           # remember the password in a cookie so the page can drop ?t= from the address bar and still reload
                           ck = "pt=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=43200" % quote(TOKEN, safe="")
                           if "https" in (self.headers.get("X-Forwarded-Proto", "") + self.headers.get("Cf-Visitor", "")):
@@ -1051,9 +1075,27 @@ jobs:
                       return self.send(204, b"", extra={"X-Err": ""})
                   self.send(404, b"not found")
 
+              def cookie_hdr(self):
+                  ck = "pt=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=43200" % quote(TOKEN, safe="")
+                  if "https" in (self.headers.get("X-Forwarded-Proto", "") + self.headers.get("Cf-Visitor", "")):
+                      ck += "; Secure"
+                  return {"Set-Cookie": ck}
+
               def do_POST(self):
                   u = urlparse(self.path)
                   qs = parse_qs(u.query)
+                  if u.path == "/api/login":
+                      # password in the request body (never in the URL); sets the session cookie
+                      try:
+                          n = int(self.headers.get("Content-Length", "0"))
+                          d = json.loads(self.rfile.read(min(n, 4096)) or b"{}")
+                          ok = hmac.compare_digest(str(d.get("t", "")).encode(), TOKEN.encode()) if TOKEN else True
+                      except Exception:
+                          ok = False
+                      if not ok:
+                          time.sleep(1.0)  # slow down guessing
+                          return self.send(401, b"unauthorized")
+                      return self.send(200, b'{"ok":true}', "application/json", self.cookie_hdr() if TOKEN else None)
                   if not self.authed(qs):
                       return self.send(401, b"unauthorized")
                   try:
@@ -1122,20 +1164,28 @@ jobs:
           #mode{position:absolute;top:2px;right:4px;font-size:11px;padding:4px 8px;border:0;border-radius:6px;background:#0008;color:#fff}
           </style></head><body><div id=wrap><div id=scr><canvas id=cv width=360 height=640></canvas><img id=img alt="" draggable=false>
           <div id=st>starting...</div><button id=mode>...</button></div>
-          <div class="row q" id=qrow><button data-p=auto>Auto</button><button data-p=min>Min</button><button data-p=low>Low</button><button data-p=med>Medium</button><button data-p=high>High</button><button id=statbtn style="flex:.7">Stats</button></div>
+          <div class="row q" id=qrow><button data-p=auto>Auto</button><button data-p=ultra>Ultra</button><button data-p=min>Min</button><button data-p=low>Low</button><button data-p=med>Medium</button><button data-p=high>High</button><button id=statbtn style="flex:.7">Stats</button></div>
           <div class=row><button data-k=back>&#9664;</button><button data-k=home>&#9679;</button><button data-k=recents>&#9632;</button><button data-k=del>&#9003;</button><button data-k=power>&#9211;</button></div>
           <div class="row apps"><button data-a=settings>Settings</button><button data-a=playstore>Play Store</button><button data-a=apps>All apps</button><button data-a=wifi>Wi-Fi</button><button id=pkg>Open pkg</button></div>
           <div id=txt><input id=in placeholder="Type text" autocomplete=off autocapitalize=off><button id=send>Send</button><button id=ent style="background:#357">Enter</button></div></div>
           <script>
-          // password: taken from ?t=, kept in sessionStorage, then removed from the address bar
-          let T=new URLSearchParams(location.search).get('t')||'';
-          try{if(T)sessionStorage.setItem('cp_t',T);else T=sessionStorage.getItem('cp_t')||'';}catch(e){}
-          if(location.search){try{history.replaceState(null,'',location.pathname+location.hash);}catch(e){}}
-          const q='t='+encodeURIComponent(T);
+          // password: comes in the URL fragment (#t=...), is sent once in a POST body, and the server answers with an HttpOnly cookie.
+          // Nothing secret stays in the address bar, the query string or sessionStorage.
+          let T='';
+          {const m=/[#&]t=([^&]*)/.exec(location.hash);if(m){try{T=decodeURIComponent(m[1]);}catch(e){T=m[1];}}
+           const lq=new URLSearchParams(location.search).get('t');if(lq)T=T||lq;}
+          try{history.replaceState(null,'',location.pathname);}catch(e){}
+          const q='';
+          async function login(){
+            if(T){const r=await fetch('api/login',{method:'POST',body:JSON.stringify({t:T}),headers:{'Content-Type':'application/json'}});if(r.ok){T='';return true;}}
+            try{const w=await fetch('api/whoami',{cache:'no-store'});if(w.ok)return true;}catch(e){}
+            for(let i=0;i<3;i++){const p=prompt('Phone password');if(!p)break;const r=await fetch('api/login',{method:'POST',body:JSON.stringify({t:p}),headers:{'Content-Type':'application/json'}});if(r.ok)return true;}
+            return false;
+          }
           const cv=document.getElementById('cv'),ctx=cv.getContext('2d'),img=document.getElementById('img'),st=document.getElementById('st'),modeBtn=document.getElementById('mode');
           let mode='h264'; // 'h264' | 'poll'
           let ws=null,dec=null,cfgKey='',nFrames=0,gotFrame=false,decErrors=0,wsFails=0,fpsCount=0,fpsVal=0,srcName='',lastInfo='',timer=null;
-          let pending=null,tsCounter=0,activeEl=cv;
+          let pending=null,tsCounter=0,activeEl=cv,totalBytes=0;
           let lastSeq=0,ackedSeq=0,rxBytes=0,rxWin=0,kbps=0,skipToKey=false,dropped=0,srv={level:'',auto:true,qd:null,cap:null},showStats=true,needReset=false;
           const PRESET_KEY='cp_preset';
           function status(){
@@ -1146,6 +1196,7 @@ jobs:
                 if(srv.level)t+=' | '+(srv.auto?'auto:':'')+srv.level;
                 if(srv.qd!=null)t+=' | lag +'+srv.qd+' ms';
                 if(dropped)t+=' | skipped '+dropped;
+                t+=' | data '+(totalBytes/1048576).toFixed(1)+' MB';
               }else t='Images (fallback) '+fpsVal+' fps';
             }
             if(lastInfo)t+=(t?'\n':'')+lastInfo;
@@ -1191,7 +1242,7 @@ jobs:
           }
           function onVideo(buf){
             const u8=new Uint8Array(buf);const isKey=u8[0]===1;
-            lastSeq=((u8[1]<<24)|(u8[2]<<16)|(u8[3]<<8)|u8[4])>>>0;rxBytes+=u8.length;
+            lastSeq=((u8[1]<<24)|(u8[2]<<16)|(u8[3]<<8)|u8[4])>>>0;rxBytes+=u8.length;totalBytes+=u8.length;
             const data=u8.subarray(5);
             if(isKey){
               const n=nalTypes(data);
@@ -1294,7 +1345,7 @@ jobs:
           document.getElementById('ent').onclick=()=>send({t:'key',name:'enter',http:{name:'enter'}},'api/key');
           inp.addEventListener('keydown',e=>{if(e.key==='Enter')document.getElementById('send').click();});
           const forced=new URLSearchParams(location.search).get('mode');
-          if(forced==='poll'){startPoll();}else startH264();
+          login().then(ok=>{if(!ok){st.textContent='Wrong password. Open the link from the app again.';return;}if(forced==='poll'){startPoll();}else startH264();});
           </script></body></html>
           PAGEHTML
           cat > /tmp/run.sh <<'RUN'
@@ -1401,9 +1452,46 @@ jobs:
           HARD=$(( ${JOB_START:-$RUN_START} + 330 * 60 ))
           [ "$END" -gt "$HARD" ] && END=$HARD
           LAST=0
+          CF_BIN=$(ls "${GITHUB_WORKSPACE:-.}/cloudflared" 2>/dev/null || find /home/runner/work -maxdepth 3 -name cloudflared -type f 2>/dev/null | head -1)
+          TUN_CHECK=0; TUN_FAILS=0
+          restart_tunnel() {
+            # new quick tunnel; the URL changes, so publish it and the app switches to it
+            [ -n "$CF_BIN" ] || { echo "tunnel watchdog: cloudflared binary not found"; return 1; }
+            echo "tunnel watchdog: restarting cloudflared"
+            pkill -x cloudflared 2>/dev/null || true
+            sleep 2
+            : > /tmp/cf-attempt.log
+            nohup "$CF_BIN" tunnel --no-autoupdate --url http://localhost:8080 > /tmp/cf-attempt.log 2>&1 &
+            for i in $(seq 1 45); do
+              NEWURL=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' /tmp/cf-attempt.log | head -1 || true)
+              [ -n "$NEWURL" ] && break
+              sleep 1
+            done
+            if [ -n "$NEWURL" ]; then
+              echo "$NEWURL" > /tmp/tunnel_url
+              echo "tunnel watchdog: new url $NEWURL"
+              bash /tmp/publish.sh ready "Tunnel was restarted, new link" || true
+              return 0
+            fi
+            return 1
+          }
           while [ "$(date +%s)" -lt "$END" ] && [ ! -f /tmp/stop_requested ]; do
             sleep 5
             NOW=$(date +%s)
+            if [ $((NOW - TUN_CHECK)) -ge 45 ]; then
+              TUN_CHECK=$NOW
+              TURL=$(cat /tmp/tunnel_url 2>/dev/null || true)
+              if ! pgrep -x cloudflared >/dev/null 2>&1; then
+                TUN_FAILS=2
+              elif [ -n "$TURL" ] && curl -s -m 10 -o /dev/null -w '%{http_code}' "$TURL/health" 2>/dev/null | grep -q '^200$'; then
+                TUN_FAILS=0
+              else
+                TUN_FAILS=$((TUN_FAILS + 1))
+              fi
+              if [ "$TUN_FAILS" -ge 2 ]; then
+                restart_tunnel && TUN_FAILS=0 || TUN_FAILS=1
+              fi
+            fi
             if [ $((NOW - LAST)) -ge 180 ]; then
               LAST=$NOW
               adb exec-out screencap -p > /tmp/shot.png 2>/dev/null || true
