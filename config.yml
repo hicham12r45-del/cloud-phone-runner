@@ -1,0 +1,7 @@
+# Cloud Phone config (optional). Read at every start.
+# apk_urls:
+#   - https://github.com/you/yourapp/releases/download/v1/app.apk
+# timezone: Africa/Casablanca
+# language: ar-MA
+# geo: 33.5731,-7.5898
+# deeplink: https://example.com
