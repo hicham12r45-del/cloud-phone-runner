@@ -1520,15 +1520,45 @@ jobs:
           sha256sum /tmp/scrcpy-server.jar || true
       - name: Start tunnel
         run: |
-          nohup ./cloudflared tunnel --no-autoupdate --url http://localhost:8080 > /tmp/cf.log 2>&1 &
           URL=""
-          for i in $(seq 1 30); do
-            URL=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' /tmp/cf.log | head -1 || true)
-            if [ -n "$URL" ]; then break; fi
-            sleep 2
+          : > /tmp/cf.log
+          for ATTEMPT in 1 2 3; do
+            echo "Starting Cloudflare quick tunnel (attempt $ATTEMPT/3)..."
+            pkill -x cloudflared 2>/dev/null || true
+            for i in $(seq 1 5); do
+              pgrep -x cloudflared >/dev/null || break
+              sleep 1
+            done
+            ATTEMPT_LOG=/tmp/cf-attempt.log
+            : > "$ATTEMPT_LOG"
+            nohup ./cloudflared tunnel --no-autoupdate --url http://localhost:8080 > "$ATTEMPT_LOG" 2>&1 &
+            CF_PID=$!
+            for i in $(seq 1 45); do
+              URL=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' "$ATTEMPT_LOG" | head -1 || true)
+              if [ -n "$URL" ]; then break; fi
+              if ! kill -0 "$CF_PID" 2>/dev/null; then break; fi
+              sleep 1
+            done
+            {
+              echo "--- cloudflared attempt $ATTEMPT/3 ---"
+              cat "$ATTEMPT_LOG"
+            } >> /tmp/cf.log
+            if [ -n "$URL" ]; then
+              echo "$URL" > /tmp/tunnel_url
+              echo "Cloudflare tunnel ready on attempt $ATTEMPT: $URL"
+              exit 0
+            fi
+            echo "Cloudflare quick tunnel attempt $ATTEMPT did not provide a URL."
+            pkill -x cloudflared 2>/dev/null || true
+            sleep 1
           done
-          echo "$URL" > /tmp/tunnel_url
-          test -n "$URL"
+          rm -f /tmp/tunnel_url
+          FAIL_MSG="Cloudflare tunnel failed after 3 attempts. Check the cloudflared log for details."
+          echo "$FAIL_MSG" > /tmp/fail_msg
+          echo "Tunnel startup failed. Last cloudflared output:"
+          tail -n 40 /tmp/cf.log || true
+          bash /tmp/publish.sh failed "$FAIL_MSG" || true
+          exit 1
       - name: Publish booting status
         run: bash /tmp/publish.sh booting
       - name: Download saved phone
