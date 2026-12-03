@@ -18,11 +18,11 @@ on:
       android:
         description: "Android version (API level)"
         type: choice
-        default: "36"
+        default: "34"
         options:
-          - "36"
-          - "35"
           - "34"
+          - "35"
+          - "36"
       restore:
         description: "Restore the saved phone for this Android version (yes/no)"
         default: "no"
@@ -69,7 +69,7 @@ env:
   GH_PUSH_TOKEN: ${{ github.token }}
   REPO: ${{ github.repository }}
   RUN_ID: ${{ github.run_id }}
-  ANDROID_API: ${{ inputs.android || '36' }}
+  ANDROID_API: ${{ inputs.android || '34' }}
   RESTORE_PHONE: ${{ inputs.restore || 'no' }}
   SAVE_PHONE: ${{ inputs.save || 'yes' }}
 jobs:
@@ -94,7 +94,9 @@ jobs:
           rm -rf /tmp/st && mkdir -p /tmp/st && cd /tmp/st || exit 1
           git init -q
           git checkout -q -b phone-status
-          printf '{"state":"%s","url":"%s","run_id":%s,"nonce":"%s","msg":"%s"}\n' "$STATE" "$URL" "$RUN_ID" "$NONCE" "$MSG" > status.json
+          REQ_API="${ANDROID_API:-34}"
+          DEV_API=$(cat /tmp/device_sdk 2>/dev/null | tr -d '\r' || true)
+          printf '{"state":"%s","url":"%s","run_id":%s,"nonce":"%s","msg":"%s","api_req":"%s","api_dev":"%s"}\n' "$STATE" "$URL" "$RUN_ID" "$NONCE" "$MSG" "$REQ_API" "$DEV_API" > status.json
           git add status.json
           if [ -f /tmp/shot.png ]; then cp /tmp/shot.png shot.png; git add shot.png; fi
           if [ -f /tmp/server.log ]; then tail -n 60 /tmp/server.log > server.log; git add server.log; fi
@@ -158,7 +160,7 @@ jobs:
               {"id": "high", "name": "High",   "size": 1024, "bps": 2_500_000, "fps": 30, "gop": 1, "cbr": False, "mw": 720, "jq": 65},
           ]
           DEFAULT_LEVEL = int(os.environ.get("START_LEVEL", "2"))  # index 2 = low (ultra and min sit below it)
-          cfg = {"level": DEFAULT_LEVEL, "auto": True, "variant": 0, "saver": False}
+          cfg = {"level": DEFAULT_LEVEL, "auto": True, "variant": 0, "saver": False, "sr_next": False}
           cfg_lock = threading.Lock()
 
 
@@ -355,15 +357,24 @@ jobs:
                   pass
               adb("shell", "pkill", "-f", "com.genymobile.scrcpy.Server", timeout=5)   # a leftover server would hold the socket
               adb("forward", "--remove", f"tcp:{SCRCPY_PORT}", timeout=5)
-              opts = f"i-frame-interval:int={L['gop']},profile:int=1,level:int=512"
-              if L["cbr"] and cfg["variant"] == 0:
-                  opts += ",bitrate-mode:int=2"        # CBR; variant 1 (retry) falls back to the v7 options
+              v = cfg["variant"]
               cmd = [ADB, "shell",
                      "CLASSPATH=/data/local/tmp/scrcpy-server.jar", "app_process", "/", "com.genymobile.scrcpy.Server",
                      SCRCPY_VERSION, "log_level=info", "tunnel_forward=true", "audio=false", "control=true",
-                     "raw_stream=true", "cleanup=false", "stay_awake=false", "power_off_on_close=false",
+                     "raw_stream=true", "cleanup=false", "stay_awake=true", "power_off_on_close=false",
                      f"max_size={L['size']}", f"video_bit_rate={L['bps']}", f"max_fps={5 if cfg['saver'] else L['fps']}",
-                     "video_codec=h264", "video_codec_options=" + opts]
+                     "video_codec=h264"]
+              if v == 0:
+                  opts = f"i-frame-interval:int={L['gop']},profile:int=1,level:int=512"
+                  if L["cbr"]:
+                      opts += ",bitrate-mode:int=2"        # CBR (no level uses it since v15.1)
+                  cmd.append("video_codec_options=" + opts)
+              elif v >= 2:
+                  # v15.2: the default software encoder (c2.android.avc.encoder) can stream black frames on some
+                  # emulator images (seen on the API 35 Play Store image); OMX.google.h264.encoder is the known alternative
+                  cmd.append("video_encoder=OMX.google.h264.encoder")
+              # variant 1: no codec options at all (the plain v7-style configuration)
+              log("scrcpy encoder variant", v)
               log("scrcpy cmd:", " ".join(cmd[1:]))
               logf = open("/tmp/scrcpy.log", "ab", buffering=0)
               proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT)
@@ -467,6 +478,9 @@ jobs:
 
           def source_loop():
               prefs = ["scrcpy", "screenrecord"] if SOURCE_PREF == "auto" else [SOURCE_PREF]
+              # v15.3: when every scrcpy encoder variant streamed black, screenrecord becomes the preferred source
+              if cfg.get("sr_next") and "screenrecord" in prefs:
+                  prefs = ["screenrecord"] + [p for p in prefs if p != "screenrecord"]
               if SOURCE_PREF == "none":
                   hub.err = "video disabled"
                   return
@@ -496,6 +510,8 @@ jobs:
                           bad[name] = bad.get(name, 0) + 1
                           if name == "scrcpy" and cfg["variant"] == 0:
                               cfg["variant"] = 1           # retry with the plain v7 codec options
+                          elif name == "scrcpy" and cfg["variant"] == 1:
+                              cfg["variant"] = 2           # v15.2: then try the other software encoder
                           log(name, "ended quickly, failures:", bad[name])
                       except Exception as e:
                           bad[name] = bad.get(name, 0) + 1
@@ -711,6 +727,7 @@ jobs:
           poll = {"jpg": b"", "seq": 0, "err": "idle", "mime": "image/jpeg", "last_req": 0.0, "running": False,
                   "maxw": LEVELS[DEFAULT_LEVEL]["mw"], "q": LEVELS[DEFAULT_LEVEL]["jq"]}
           poll_lock = threading.Lock()
+          diag = {"screen_luma": None, "wakefulness": "", "black_report": 0.0}
 
 
           def png_size(b):
@@ -914,6 +931,7 @@ jobs:
               with hub.lock:
                   gop = list(hub.gop)
                   hub.clients.add(c)
+              wake_screen()  # v15.2: a fresh viewer should never stare at a slept (black) screen
               c.preload(gop)
               threading.Thread(target=c.sender, daemon=True).start()
               try:
@@ -1078,11 +1096,20 @@ jobs:
                   pass
 
 
+          def wake_screen():
+              # KEYCODE_WAKEUP: no-op when the screen is already on, so it is safe to repeat.
+              try:
+                  adb("shell", "input", "keyevent", "224", timeout=5)
+              except Exception:
+                  pass
+
+
           def active_loop():
               while True:
                   time.sleep(20)
                   if hub.clients:
                       touch_active()
+                      wake_screen()  # v15.2: keep the emulator screen from sleeping (black video) while someone watches
 
 
           def safe_name(n):
@@ -1448,6 +1475,53 @@ jobs:
               return prev_hash is not None and cur_hash != prev_hash
 
 
+          def screen_luma(png):
+              """Average luma (0-255) of a screencap, or None when it cannot be measured."""
+              if Image:
+                  try:
+                      im = Image.open(io.BytesIO(png)).convert("L").resize((32, 32))
+                      return sum(im.getdata()) / 1024.0
+                  except Exception:
+                      return None
+              # no Pillow on the runner: a uniform black PNG compresses to almost nothing,
+              # while any real screen content (even a dark wallpaper with icons) is much larger
+              return 0.0 if len(png) < 30000 else None
+
+
+          def black_loop():
+              """v15.2: the device display itself can go black on API 35 emulators (scrcpy then streams black and
+              screencap is black too). Detect it from the screencap, wake the phone, and restart the source if needed."""
+              blacks = 0
+              while True:
+                  time.sleep(20)
+                  try:
+                      if not hub.clients:
+                          blacks = 0
+                          continue
+                      png = adb("exec-out", "screencap", "-p", binary=True, timeout=20)
+                      if len(png) < 100 or png[:4] != b"\x89PNG":
+                          continue
+                      diag["screen_luma"] = screen_luma(png)
+                      try:
+                          wp = adb("shell", "dumpsys", "power", timeout=10)
+                          m = _re.search(r"mWakefulness=(\w+)", wp)
+                          if m:
+                              diag["wakefulness"] = m.group(1)
+                      except Exception:
+                          pass
+                      if diag["screen_luma"] is not None and diag["screen_luma"] < 2:
+                          blacks += 1
+                          log("screen looks black (check %d, luma %s), waking" % (blacks, diag["screen_luma"]))
+                          wake_screen()
+                          if blacks >= 3 and hub.source == "scrcpy":
+                              restart_source("watchdog: the screen itself stayed black")
+                              blacks = 0
+                      else:
+                          blacks = 0
+                  except Exception as e:
+                      log("black watchdog:", e)
+
+
           def frozen_loop():
               prev = None
               while True:
@@ -1471,6 +1545,29 @@ jobs:
 
 
           def tool_cmd2(path, d):
+              if path == "/api/wake":
+                  # v15.2: the page asks for this when it sees a black picture (H.264 or images)
+                  wake_screen()
+                  try:
+                      adb("shell", "input", "keyevent", "82", timeout=5)   # dismiss a swipe lockscreen
+                  except Exception:
+                      pass
+                  if d.get("reason") == "black":
+                      now = time.time()
+                      prev = diag.get("black_report", 0.0)
+                      diag["black_report"] = now
+                      if now - prev < 90:
+                          if cfg["variant"] < 2:
+                              cfg["variant"] += 1
+                              restart_source("client reported a black picture twice, trying encoder variant %d" % cfg["variant"])
+                              return {"out": "awake, switched video encoder (variant %d)" % cfg["variant"]}
+                          if hub.source == "scrcpy" and not cfg.get("sr_next"):
+                              # v15.3: all scrcpy encoder variants streamed black (seen on API 35 emulator images);
+                              # screenrecord captures through a different path and is the last H.264 resort
+                              cfg["sr_next"] = True
+                              restart_source("black picture persisted on every scrcpy encoder, trying screenrecord")
+                              return {"out": "awake, switched video source to screenrecord"}
+                  return {"out": "awake"}
               if path == "/api/term":
                   return {"out": term_run(d.get("cmd"))}
               if path == "/api/deeplink":
@@ -1494,7 +1591,7 @@ jobs:
               raise KeyError(path)
 
 
-          V15_POST = ("/api/term", "/api/deeplink", "/api/tz", "/api/locale", "/api/root", "/api/saver", "/api/perf", "/api/logtail")
+          V15_POST = ("/api/term", "/api/deeplink", "/api/tz", "/api/locale", "/api/root", "/api/saver", "/api/perf", "/api/logtail", "/api/wake")
 
 
           class H(BaseHTTPRequestHandler):
@@ -1579,7 +1676,8 @@ jobs:
                           pass
                       st = {"source": hub.source, "err": hub.err, "frames": hub.frames, "bytes": hub.bytes,
                             "idle": round(hub.idle_for(), 1), "clients": len(hub.clients),
-                            "control": bool(sources["ctrl"]), "saver": cfg["saver"], "root": ROOT["on"], "time": time_info(), "recording": rec["on"], "level": cur()["id"], "auto": cfg["auto"], "qdelay": adapt["qd"], "screen": [dev["pw"], dev["ph"]], "log": lines}
+                            "control": bool(sources["ctrl"]), "saver": cfg["saver"], "root": ROOT["on"], "time": time_info(), "recording": rec["on"], "level": cur()["id"], "auto": cfg["auto"], "qdelay": adapt["qd"], "screen": [dev["pw"], dev["ph"]], "log": lines,
+                            "enc_variant": cfg["variant"], "screen_luma": diag.get("screen_luma"), "wakefulness": diag.get("wakefulness")}
                       return self.send(200, json.dumps(st).encode(), "application/json")
                   if u.path == "/frame":
                       ensure_poll()
@@ -1665,13 +1763,14 @@ jobs:
           if __name__ == "__main__":
               if not TOKEN:
                   log("WARNING: PHONE_TOKEN not set, no auth")
-              log("phone_server v15 starting, port", PORT, "source pref", SOURCE_PREF)
+              log("phone_server v15.3 starting, port", PORT, "source pref", SOURCE_PREF)
               refresh_size()
               log("screen size", dev)
               threading.Thread(target=source_loop, daemon=True).start()
               threading.Thread(target=adapt_loop, daemon=True).start()
               threading.Thread(target=active_loop, daemon=True).start()
               threading.Thread(target=frozen_loop, daemon=True).start()
+              threading.Thread(target=black_loop, daemon=True).start()
               touch_active()
               Server(("0.0.0.0", PORT), H).serve_forever()
           PYSRV
@@ -1804,8 +1903,50 @@ jobs:
           function draw(){
             const f=pending;if(!f)return;pending=null;
             if(cv.width!==f.displayWidth||cv.height!==f.displayHeight){cv.width=f.displayWidth;cv.height=f.displayHeight;}
-            ctx.drawImage(f,0,0);f.close();
+            ctx.drawImage(f,0,0);checkBlack(f);f.close();
           }
+          // v15.2/v15.3: black-picture recovery. Some emulator images (seen on API 35) stream valid H.264 that decodes to
+          // pure black frames while the phone screen is fine, and the device display itself can also go black.
+          // Steps: 6 s black -> ask the server to wake the phone. The server then tries, per report, another
+          // scrcpy encoder and finally the screenrecord source. Still black at ~28 s -> switch to the image stream.
+          // In image mode, 10 s of black frames -> wake again; if images stay black too, say what to do next.
+          const samp=document.createElement('canvas');samp.width=24;samp.height=24;
+          const sctx=samp.getContext('2d',{willReadFrequently:true});
+          let blackSince=0,blackChecks=0,autoFell=false,drawn=0,wakeAsked=0,lastWake=0;
+          function lumaOf(src){
+            sctx.drawImage(src,0,0,24,24);
+            const d=sctx.getImageData(0,0,24,24).data;
+            let sum=0;for(let i=0;i<d.length;i+=4)sum+=d[i]*3+d[i+1]*6+d[i+2];
+            return sum/(d.length/4*10); // ~0-255 average luma of the whole picture
+          }
+          function checkBlack(f){
+            if(autoFell||mode!=='h264')return;
+            if(++drawn%10)return;
+            try{
+              if(lumaOf(f)<2){if(blackSince){blackChecks++;}else{blackSince=performance.now();blackChecks=1;}}
+              else{blackSince=0;blackChecks=0;wakeAsked=0;}
+              const t=blackSince?performance.now()-blackSince:0;
+              if(t>6000&&blackChecks>=3&&wakeAsked<3&&performance.now()-lastWake>5000){
+                wakeAsked++;lastWake=performance.now();api('api/wake',{reason:'black'});
+                setInfo(wakeAsked<3?'picture is black, waking the phone...':'picture is black, trying another video source...');
+              }
+              if(t>28000&&blackChecks>=6){
+                autoFell=true;stopH264();startPoll();setInfo('H.264 picture stayed black, switched to images');
+              }
+            }catch(e){}
+          }
+          let imgBlackSince=0,lastImgWake=0,imgHint=false;
+          setInterval(()=>{
+            if(mode!=='poll'||!img.src||!img.naturalWidth)return;
+            try{
+              const now=performance.now();
+              if(lumaOf(img)<2){
+                if(!imgBlackSince)imgBlackSince=now;
+                if(now-imgBlackSince>10000&&now-lastImgWake>20000){lastImgWake=now;api('api/wake',{reason:'black'});setInfo('screen looks black, waking the phone...');}
+                if(autoFell&&!imgHint&&now-imgBlackSince>25000){imgHint=true;setInfo('images are black too - start a new phone on Android 14 and send Copy report from the app');}
+              }else{imgBlackSince=0;imgHint=false;}
+            }catch(e){}
+          },2000);
           function onVideo(buf){
             const u8=new Uint8Array(buf);const isKey=u8[0]===1;
             lastSeq=((u8[1]<<24)|(u8[2]<<16)|(u8[3]<<8)|u8[4])>>>0;rxBytes+=u8.length;totalBytes+=u8.length;
@@ -1822,14 +1963,14 @@ jobs:
             if(!dec||dec.state!=='configured')return;
             if(!isKey&&(!nFrames||skipToKey))return;
             // keep latency low: if the decoder is falling behind, skip everything until the next keyframe
-            if(dec.decodeQueueSize>6&&!isKey){skipToKey=true;dropped++;return;}
+            if(dec.decodeQueueSize>4&&!isKey){skipToKey=true;dropped++;return;}
             try{
               dec.decode(new EncodedVideoChunk({type:isKey?'key':'delta',timestamp:(tsCounter++)*16667,data}));
               nFrames++;
             }catch(e){console.log('decode throw',e);cfgKey='';}
           }
           function startH264(){
-            ptrs.clear();mode='h264';cv.style.display='';img.style.display='none';activeEl=cv;gotFrame=false;nFrames=0;lastSeq=ackedSeq=0;skipToKey=false;status();
+            ptrs.clear();mode='h264';cv.style.display='';img.style.display='none';activeEl=cv;gotFrame=false;nFrames=0;lastSeq=ackedSeq=0;skipToKey=false;blackSince=0;blackChecks=0;autoFell=false;drawn=0;wakeAsked=0;lastWake=0;status();
             if(!('VideoDecoder' in window)||!('WebSocket' in window)){return fallback('WebCodecs not available in this WebView');}
             const proto=location.protocol==='https:'?'wss:':'ws:';
             ws=new WebSocket(proto+'//'+location.host+'/ws?'+q);ws.binaryType='arraybuffer';
@@ -1843,7 +1984,7 @@ jobs:
                   if(sp&&sp!==(m.auto?'auto':m.level)&&ws&&ws.readyState===1)ws.send(JSON.stringify({t:'preset',v:sp}));if(m.source==='none'&&m.err){clearTimeout(watchdog);fallback('server: '+m.err);}}
                 else if(m.t==='info')setInfo(m.msg);
                 else if(m.t==='stats'){srv.level=m.level;srv.auto=m.auto;srv.qd=m.qd;srv.cap=m.cap;status();}
-                else if(m.t==='restart'){needReset=true;nFrames=0;skipToKey=true;setInfo('switching quality...');}
+                else if(m.t==='restart'){needReset=true;nFrames=0;skipToKey=true;blackSince=0;blackChecks=0;setInfo('switching video...');}
                 else if(m.t==='pong'){srcName=m.source;}
                 return;
               }
@@ -2008,7 +2149,7 @@ jobs:
           exec > >(tee -a /tmp/run.log) 2>&1
           echo "run.sh started $(date)"
           RUN_START=$(date +%s)
-          API="${ANDROID_API:-36}"
+          API="${ANDROID_API:-34}"
           EMU_OPTS="-no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect"
           WORK=/mnt/phonesave
           sudo mkdir -p "$WORK" 2>/dev/null && sudo chown "$(id -u):$(id -g)" "$WORK" 2>/dev/null || { WORK=/tmp/phonesave; mkdir -p "$WORK"; }
@@ -2083,6 +2224,7 @@ jobs:
             adb shell wm size
           } > /tmp/diag.log 2>&1
           cat /tmp/diag.log
+          adb shell getprop ro.build.version.sdk | tr -d '\r' > /tmp/device_sdk || true
           # make sure Settings and Play Store are enabled (harmless if they already are)
           adb shell pm enable com.android.settings || true
           adb shell pm enable com.android.vending || true
@@ -2437,7 +2579,7 @@ jobs:
       - name: Run emulator (Google Play image)
         uses: reactivecircus/android-emulator-runner@v2
         with:
-          api-level: ${{ inputs.android || 36 }}
+          api-level: ${{ inputs.android || 34 }}
           target: ${{ inputs.target || 'google_apis_playstore' }}
           arch: x86_64
           profile: ${{ inputs.profile || 'pixel_5' }}
