@@ -1763,7 +1763,7 @@ jobs:
           if __name__ == "__main__":
               if not TOKEN:
                   log("WARNING: PHONE_TOKEN not set, no auth")
-              log("phone_server v15.3 starting, port", PORT, "source pref", SOURCE_PREF)
+              log("phone_server v15.4 starting, port", PORT, "source pref", SOURCE_PREF)
               refresh_size()
               log("screen size", dev)
               threading.Thread(target=source_loop, daemon=True).start()
@@ -2267,7 +2267,8 @@ jobs:
             : > /tmp/cf-attempt.log
             nohup "$CF_BIN" tunnel --no-autoupdate --url http://localhost:8080 > /tmp/cf-attempt.log 2>&1 &
             for i in $(seq 1 45); do
-              NEWURL=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' /tmp/cf-attempt.log | head -1 || true)
+              # v15.4: match only the real quick-tunnel URL; cloudflared also logs api.trycloudflare.com (registration), which is not the tunnel
+              NEWURL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cf-attempt.log | grep -v '^https://api\.trycloudflare\.com$' | head -1 || true)
               [ -n "$NEWURL" ] && break
               sleep 1
             done
@@ -2304,14 +2305,19 @@ jobs:
             if [ $((NOW - TUN_CHECK)) -ge 45 ]; then
               TUN_CHECK=$NOW
               TURL=$(cat /tmp/tunnel_url 2>/dev/null || true)
+              # v15.4: a healthy tunnel is never restarted. cloudflared dead -> restart at once.
+              # Public /health can fail briefly at the Cloudflare edge while the tunnel is fine, so only
+              # restart after 3 failed checks in a row (~2 min), and never when we have no URL at all.
               if ! pgrep -x cloudflared >/dev/null 2>&1; then
-                TUN_FAILS=2
-              elif [ -n "$TURL" ] && curl -s -m 10 -o /dev/null -w '%{http_code}' "$TURL/health" 2>/dev/null | grep -q '^200$'; then
+                TUN_FAILS=3
+              elif [ -z "$TURL" ]; then
+                TUN_FAILS=0
+              elif curl -s -m 10 -o /dev/null -w '%{http_code}' "$TURL/health" 2>/dev/null | grep -q '^200$'; then
                 TUN_FAILS=0
               else
                 TUN_FAILS=$((TUN_FAILS + 1))
               fi
-              if [ "$TUN_FAILS" -ge 2 ]; then
+              if [ "$TUN_FAILS" -ge 3 ]; then
                 restart_tunnel && TUN_FAILS=0 || TUN_FAILS=1
               fi
             fi
@@ -2546,7 +2552,8 @@ jobs:
             nohup ./cloudflared tunnel --no-autoupdate --url http://localhost:8080 > "$ATTEMPT_LOG" 2>&1 &
             CF_PID=$!
             for i in $(seq 1 45); do
-              URL=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' "$ATTEMPT_LOG" | head -1 || true)
+              # v15.4: match only the real quick-tunnel URL; cloudflared also logs api.trycloudflare.com (registration), which is not the tunnel
+              URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$ATTEMPT_LOG" | grep -v '^https://api\.trycloudflare\.com$' | head -1 || true)
               if [ -n "$URL" ]; then break; fi
               if ! kill -0 "$CF_PID" 2>/dev/null; then break; fi
               sleep 1
@@ -2562,7 +2569,7 @@ jobs:
             fi
             echo "Cloudflare quick tunnel attempt $ATTEMPT did not provide a URL."
             pkill -x cloudflared 2>/dev/null || true
-            sleep 1
+            sleep 8
           done
           rm -f /tmp/tunnel_url
           FAIL_MSG="Cloudflare tunnel failed after 3 attempts. Check the cloudflared log for details."
