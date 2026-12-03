@@ -96,7 +96,9 @@ jobs:
           git checkout -q -b phone-status
           REQ_API="${ANDROID_API:-34}"
           DEV_API=$(cat /tmp/device_sdk 2>/dev/null | tr -d '\r' || true)
-          printf '{"state":"%s","url":"%s","run_id":%s,"nonce":"%s","msg":"%s","api_req":"%s","api_dev":"%s"}\n' "$STATE" "$URL" "$RUN_ID" "$NONCE" "$MSG" "$REQ_API" "$DEV_API" > status.json
+          LIVE=$(cat /tmp/live.json 2>/dev/null | tr -d '\n' || true)
+          [ -n "$LIVE" ] || LIVE='null'
+          printf '{"state":"%s","url":"%s","run_id":%s,"nonce":"%s","msg":"%s","api_req":"%s","api_dev":"%s","live":%s}\n' "$STATE" "$URL" "$RUN_ID" "$NONCE" "$MSG" "$REQ_API" "$DEV_API" "$LIVE" > status.json
           git add status.json
           if [ -f /tmp/shot.png ]; then cp /tmp/shot.png shot.png; git add shot.png; fi
           if [ -f /tmp/server.log ]; then tail -n 60 /tmp/server.log > server.log; git add server.log; fi
@@ -361,11 +363,14 @@ jobs:
               cmd = [ADB, "shell",
                      "CLASSPATH=/data/local/tmp/scrcpy-server.jar", "app_process", "/", "com.genymobile.scrcpy.Server",
                      SCRCPY_VERSION, "log_level=info", "tunnel_forward=true", "audio=false", "control=true",
-                     "raw_stream=true", "cleanup=false", "stay_awake=true", "power_off_on_close=false",
+                     "raw_stream=true", "cleanup=false", "stay_awake=false", "power_off_on_close=false",
                      f"max_size={L['size']}", f"video_bit_rate={L['bps']}", f"max_fps={5 if cfg['saver'] else L['fps']}",
                      "video_codec=h264"]
+              # v15.5: repeat-previous-frame-after keeps frames flowing when the screen is static (the emulator's surface
+              # encoder otherwise emits nothing until something changes, which looks like a dead/black stream)
+              REP = "repeat-previous-frame-after:long=200000"
               if v == 0:
-                  opts = f"i-frame-interval:int={L['gop']},profile:int=1,level:int=512"
+                  opts = f"i-frame-interval:int={L['gop']},profile:int=1,level:int=512,{REP}"
                   if L["cbr"]:
                       opts += ",bitrate-mode:int=2"        # CBR (no level uses it since v15.1)
                   cmd.append("video_codec_options=" + opts)
@@ -373,7 +378,9 @@ jobs:
                   # v15.2: the default software encoder (c2.android.avc.encoder) can stream black frames on some
                   # emulator images (seen on the API 35 Play Store image); OMX.google.h264.encoder is the known alternative
                   cmd.append("video_encoder=OMX.google.h264.encoder")
-              # variant 1: no codec options at all (the plain v7-style configuration)
+                  cmd.append("video_codec_options=" + REP)
+              if v == 1:
+                  cmd.append("video_codec_options=" + REP)
               log("scrcpy encoder variant", v)
               log("scrcpy cmd:", " ".join(cmd[1:]))
               logf = open("/tmp/scrcpy.log", "ab", buffering=0)
@@ -1231,12 +1238,47 @@ jobs:
               raise KeyError(path)
 
 
+          shot_cache = {"t": 0.0, "png": b""}
+          shot_lock = threading.Lock()
+          shot_stats = {"n": 0, "bytes": 0}
+
+
+          def shot_png():
+              """One adb screencap shared by all callers (Tools>Screenshot and the image mode): same code path, 120 ms cache."""
+              with shot_lock:
+                  if shot_cache["png"] and time.time() - shot_cache["t"] < 0.12:
+                      return shot_cache["png"]
+                  png = adb("exec-out", "screencap", "-p", binary=True, timeout=20)
+                  if len(png) < 100 or png[:4] != b"\x89PNG":
+                      raise RuntimeError("screencap returned no image")
+                  shot_cache.update(t=time.time(), png=png)
+                  return png
+
+
           def tool_get(path, qs):
               """GET tool endpoints. Returns (code, bytes, ctype, extra) or None."""
               if path == "/api/shot":
-                  png = adb("exec-out", "screencap", "-p", binary=True, timeout=20)
-                  if png[:4] != b"\x89PNG":
-                      return 500, b"screencap failed", "text/plain", None
+                  try:
+                      png = shot_png()
+                  except Exception as e:
+                      return 500, ("screencap failed: %s" % str(e)[:150]).encode(), "text/plain", None
+                  if qs.get("fmt", [""])[0] == "jpg":
+                      # v15.5: the page's image mode uses this same screencap path, only re-encoded as a small JPEG
+                      if Image:
+                          try:
+                              w = max(120, min(1080, int(float(qs.get("w", ["400"])[0]))))
+                              q = max(15, min(90, int(float(qs.get("q", ["45"])[0]))))
+                              im = Image.open(io.BytesIO(png)).convert("RGB")
+                              if im.width > w:
+                                  im = im.resize((w, max(1, round(im.height * w / im.width))))
+                              buf = io.BytesIO()
+                              im.save(buf, "JPEG", quality=q)
+                              shot_stats["n"] += 1
+                              shot_stats["bytes"] += len(buf.getvalue())
+                              return 200, buf.getvalue(), "image/jpeg", {"X-W": str(im.width), "X-H": str(im.height)}
+                          except Exception as e:
+                              log("shot jpg error:", e)
+                      return 200, png, "image/png", None
                   return 200, png, "image/png", {"Content-Disposition": 'attachment; filename="screenshot-%d.png"' % int(time.time())}
               if path == "/api/rec.mp4":
                   tmp = tempfile.mktemp(suffix=".mp4")
@@ -1479,8 +1521,9 @@ jobs:
               """Average luma (0-255) of a screencap, or None when it cannot be measured."""
               if Image:
                   try:
-                      im = Image.open(io.BytesIO(png)).convert("L").resize((32, 32))
-                      return sum(im.getdata()) / 1024.0
+                      im = Image.open(io.BytesIO(png)).convert("L")
+                      im = im.resize((1, 1), getattr(Image, "BOX", 0))
+                      return float(im.getpixel((0, 0)))
                   except Exception:
                       return None
               # no Pillow on the runner: a uniform black PNG compresses to almost nothing,
@@ -1495,13 +1538,14 @@ jobs:
               while True:
                   time.sleep(20)
                   try:
-                      if not hub.clients:
+                      if not hub.clients and time.time() - shot_cache["t"] > 30:
                           blacks = 0
                           continue
                       png = adb("exec-out", "screencap", "-p", binary=True, timeout=20)
                       if len(png) < 100 or png[:4] != b"\x89PNG":
                           continue
                       diag["screen_luma"] = screen_luma(png)
+                      log("black check: luma", diag["screen_luma"])
                       try:
                           wp = adb("shell", "dumpsys", "power", timeout=10)
                           m = _re.search(r"mWakefulness=(\w+)", wp)
@@ -1513,13 +1557,32 @@ jobs:
                           blacks += 1
                           log("screen looks black (check %d, luma %s), waking" % (blacks, diag["screen_luma"]))
                           wake_screen()
-                          if blacks >= 3 and hub.source == "scrcpy":
+                          if blacks >= 3 and hub.source == "scrcpy" and hub.clients:
                               restart_source("watchdog: the screen itself stayed black")
                               blacks = 0
                       else:
                           blacks = 0
                   except Exception as e:
                       log("black watchdog:", e)
+
+
+          def stats_loop():
+              """v15.5: every 10 s, one line in server.log and /tmp/live.json (run.sh publishes it in status.json)."""
+              prev = (0, 0)
+              while True:
+                  time.sleep(10)
+                  try:
+                      d = {"source": hub.source, "frames": hub.frames, "bytes": hub.bytes,
+                           "dframes": hub.frames - prev[0], "dbytes": hub.bytes - prev[1], "clients": len(hub.clients),
+                           "luma": diag.get("screen_luma"), "wake": diag.get("wakefulness"), "variant": cfg["variant"],
+                           "shots": shot_stats["n"], "shot_bytes": shot_stats["bytes"], "err": (hub.err or "")[:80], "t": int(time.time())}
+                      prev = (hub.frames, hub.bytes)
+                      log("stats " + " ".join("%s=%s" % kv for kv in d.items()))
+                      tmp = "/tmp/live.json.tmp"
+                      open(tmp, "w").write(json.dumps(d))
+                      os.replace(tmp, "/tmp/live.json")
+                  except Exception as e:
+                      log("stats loop:", e)
 
 
           def frozen_loop():
@@ -1763,7 +1826,7 @@ jobs:
           if __name__ == "__main__":
               if not TOKEN:
                   log("WARNING: PHONE_TOKEN not set, no auth")
-              log("phone_server v15.4 starting, port", PORT, "source pref", SOURCE_PREF)
+              log("phone_server v15.5 starting, port", PORT, "source pref", SOURCE_PREF)
               refresh_size()
               log("screen size", dev)
               threading.Thread(target=source_loop, daemon=True).start()
@@ -1771,6 +1834,7 @@ jobs:
               threading.Thread(target=active_loop, daemon=True).start()
               threading.Thread(target=frozen_loop, daemon=True).start()
               threading.Thread(target=black_loop, daemon=True).start()
+              threading.Thread(target=stats_loop, daemon=True).start()
               touch_active()
               Server(("0.0.0.0", PORT), H).serve_forever()
           PYSRV
@@ -1783,7 +1847,6 @@ jobs:
           #wrap{display:flex;flex-direction:column;height:100%}
           #scr{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;position:relative}
           #cv,#img{max-width:100%;max-height:100%;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-user-drag:none;background:#000}
-          #img{display:none}
           .row{display:flex;gap:6px;padding:5px 6px;background:#222}
           .row button{flex:1;padding:11px 0;font-size:15px;border:0;border-radius:8px;background:#444;color:#fff}
           .row.apps button{background:#335;font-size:13px;padding:9px 0}
@@ -1809,7 +1872,7 @@ jobs:
           #kb button{flex:1;min-width:0;padding:10px 0;font-size:17px;border:0;border-radius:6px;background:#555;color:#fff}
           #kb button.fn{background:#357;font-size:13px}
           #tools pre{font-size:11px;white-space:pre-wrap;background:#111;color:#cfc;padding:6px;border-radius:6px;max-height:30vh;overflow:auto}
-          </style></head><body><div id=wrap><div id=scr><canvas id=cv width=360 height=640></canvas><img id=img alt="" draggable=false>
+          </style></head><body><div id=wrap><div id=scr><canvas id=cv width=360 height=640></canvas><img id=img alt="" draggable=false style="display:none">
           <div id=st>starting...</div><button id=mode>...</button></div>
           <div class="row q" id=qrow><button data-p=auto>Auto</button><button data-p=ultra>Ultra</button><button data-p=min>Min</button><button data-p=low>Low</button><button data-p=med>Medium</button><button data-p=high>High</button><button id=statbtn style="flex:.7">Stats</button><button id=toolsbtn style="flex:.8">Tools</button></div>
           <div class=row><button data-k=back>&#9664;</button><button data-k=home>&#9679;</button><button data-k=recents>&#9632;</button><button data-k=del>&#9003;</button><button data-k=power>&#9211;</button></div>
@@ -1862,7 +1925,7 @@ jobs:
                 if(srv.qd!=null)t+=' | lag +'+srv.qd+' ms';
                 if(dropped)t+=' | skipped '+dropped;
                 t+=' | data '+(totalBytes/1048576).toFixed(1)+' MB';
-              }else t='Images (fallback) '+fpsVal+' fps';
+              }else{t='Images '+fpsVal+' fps | '+Math.round(pollW)+'px q'+Math.round(pollQ)+(pollAuto?' auto':'')+' | '+pollMs+' ms | '+pollKB+' KB | data '+(totalBytes/1048576).toFixed(1)+' MB';if(pollErr)t+='\nimage error: '+pollErr;else if(!pollOk)t+='\nwaiting for first image...';}
             }
             if(lastInfo)t+=(t?'\n':'')+lastInfo;
             st.textContent=t;
@@ -1874,7 +1937,7 @@ jobs:
           document.querySelectorAll('[data-p]').forEach(b=>b.onclick=()=>{
             const p=b.dataset.p;try{localStorage.setItem(PRESET_KEY,p);}catch(e){}
             if(mode==='h264'&&ws&&ws.readyState===1){ws.send(JSON.stringify({t:'preset',v:p}));setInfo('quality: '+p);}
-            else if(mode!=='h264'){fetch('api/preset?'+q,{method:'POST',body:JSON.stringify({v:p}),headers:{'Content-Type':'application/json'}}).catch(()=>{});}
+            else if(mode!=='h264'){pollPreset(p);setInfo('image quality: '+p);}
           });
           function setInfo(m){lastInfo=m;status();setTimeout(()=>{if(lastInfo===m){lastInfo='';status();}},4000);}
 
@@ -2002,23 +2065,50 @@ jobs:
           }
 
           // ---------- polling fallback (v5)
-          let pollRun=0,last=0;
+          let pollRun=0,pollW=400,pollQ=45,pollAuto=true,pollMs=0,pollKB=0,pollErr='',pollOk=0;
+          const PP={ultra:[240,28],min:[320,35],low:[400,45],med:[540,55],high:[720,65]};
+          try{const w=+localStorage.getItem('cp_pw'),q=+localStorage.getItem('cp_pq');if(w>=200&&q>=20){pollW=w;pollQ=q;}}catch(e){}
+          function pollPreset(p){if(p==='auto'){pollAuto=true;}else if(PP[p]){pollAuto=false;pollW=PP[p][0];pollQ=PP[p][1];}}
+          // v15.5: images come from api/shot?fmt=jpg, the same endpoint and cookie as Tools>Screenshot. One request in flight,
+          // so a slow link always shows the newest frame (nothing queues). Size and JPEG quality follow the measured speed.
           async function pollLoop(id){
+            let lastAdapt=0;
             while(pollRun===id){
+              const t0=performance.now();
               try{
-                const r=await fetch('frame?'+q+'&after='+last,{cache:'no-store'});
+                const r=await fetch('api/shot?fmt=jpg&w='+Math.round(pollW)+'&q='+Math.round(pollQ)+'&_='+Date.now(),{cache:'no-store',credentials:'same-origin'});
                 if(pollRun!==id)return;
-                if(r.status===200){const b=await r.blob();const u=URL.createObjectURL(b);const o=img.src;img.src=u;if(o&&o.startsWith('blob:'))URL.revokeObjectURL(o);last=+r.headers.get('X-Seq')||last;fpsCount++;}
-                else if(r.status===204){await new Promise(s=>setTimeout(s,300));}
-                else if(r.status===401){status();await new Promise(s=>setTimeout(s,2000));}
-                else await new Promise(s=>setTimeout(s,1000));
-              }catch(e){await new Promise(s=>setTimeout(s,1000));}
+                if(r.status===200){
+                  const ct=r.headers.get('Content-Type')||'';
+                  const b=await r.blob();
+                  if(!/^image\//.test(ct)||b.size<200)throw new Error('bad image ('+ct+', '+b.size+' bytes)');
+                  const u=URL.createObjectURL(b);
+                  const tmp=new Image();tmp.src=u;
+                  try{await tmp.decode();}catch(e){URL.revokeObjectURL(u);throw new Error('image decode failed');}
+                  if(pollRun!==id){URL.revokeObjectURL(u);return;}
+                  const o=img.src;img.src=u;if(o&&o.startsWith('blob:'))URL.revokeObjectURL(o);
+                  fpsCount++;pollOk++;pollErr='';pollKB=Math.round(b.size/1024);totalBytes+=b.size;
+                  pollMs=Math.round(performance.now()-t0);
+                  const now=performance.now();
+                  if(pollAuto&&now-lastAdapt>1500){lastAdapt=now;
+                    if(pollMs>900){pollW=Math.max(240,pollW*0.85);pollQ=Math.max(30,pollQ-5);}
+                    else if(pollMs<400){pollW=Math.min(720,pollW*1.1);pollQ=Math.min(70,pollQ+3);}
+                    try{localStorage.setItem('cp_pw',Math.round(pollW));localStorage.setItem('cp_pq',Math.round(pollQ));}catch(e){}
+                  }
+                  const spent=performance.now()-t0;if(spent<100)await new Promise(s=>setTimeout(s,100-spent));
+                }else{
+                  pollErr='server said '+r.status;
+                  if(r.status===401)pollErr='not logged in (401), reopen the link from the app';
+                  await new Promise(s=>setTimeout(s,r.status===401?2000:1000));
+                }
+              }catch(e){pollErr=String(e&&e.message||e);await new Promise(s=>setTimeout(s,1000));}
+              status();
             }
           }
-          function startPoll(){ptrs.clear();mode='poll';cv.style.display='none';img.style.display='';activeEl=img;pollRun++;last=0;pollLoop(pollRun);modeBtn.textContent='Try H.264';status();}
+          function startPoll(){ptrs.clear();mode='poll';cv.style.display='none';img.style.display='block';activeEl=img;pollRun++;pollLoop(pollRun);modeBtn.textContent='H.264 (experimental)';try{localStorage.setItem('cp_mode','poll');}catch(e){}status();}
           function stopPoll(){pollRun++;}
-          modeBtn.onclick=()=>{ if(mode==='h264'){stopH264();startPoll();} else {stopPoll();wsFails=0;decErrors=0;startH264();modeBtn.textContent='Use images';} };
-          modeBtn.textContent='Use images';
+          modeBtn.onclick=()=>{ if(mode==='h264'){stopH264();startPoll();} else {stopPoll();wsFails=0;decErrors=0;startH264();modeBtn.textContent='Use images';try{localStorage.setItem('cp_mode','h264');}catch(e){}} };
+          modeBtn.textContent='H.264 (experimental)';
 
           // ---------- input
           function post(p,d){return fetch(p+'?'+q,{method:'POST',body:JSON.stringify(d),headers:{'Content-Type':'application/json'}}).catch(()=>{});}
@@ -2140,7 +2230,7 @@ jobs:
             tmsg(msg);const stt=document.getElementById('st');if(stt)stt.textContent=msg;}
           document.getElementById('remeasure').onclick=()=>autoSpeed(true);
           const forced=new URLSearchParams(location.search).get('mode');
-          login().then(ok=>{if(!ok){st.textContent='Wrong password. Open the link from the app again.';return;}if(forced==='poll'){startPoll();}else startH264();setTimeout(()=>autoSpeed(false),4000);});
+          login().then(ok=>{if(!ok){st.textContent='Wrong password. Open the link from the app again.';return;}let pm='poll';try{pm=localStorage.getItem('cp_mode')||'poll';}catch(e){}if(forced==='h264')pm='h264';if(forced==='poll'||pm!=='h264'){startPoll();}else startH264();setTimeout(()=>autoSpeed(false),4000);});
           </script></body></html>
           PAGEHTML
           cat > /tmp/run.sh <<'RUN'
@@ -2321,7 +2411,7 @@ jobs:
                 restart_tunnel && TUN_FAILS=0 || TUN_FAILS=1
               fi
             fi
-            if [ $((NOW - LAST)) -ge 180 ]; then
+            if [ $((NOW - LAST)) -ge 90 ]; then
               LAST=$NOW
               adb exec-out screencap -p > /tmp/shot.png 2>/dev/null || true
               bash /tmp/publish.sh ready || true
