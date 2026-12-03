@@ -953,6 +953,9 @@ jobs:
                           if len(data) in (9, 10):
                               a, fx, fy, w, hh = struct.unpack(">BHHHH", data[:9])
                               pid = data[9] if len(data) == 10 else 0
+                              vw0, vh0 = video_size()                 # v16: scrcpy needs its own video size; the native viewer may not know it
+                              if vw0 and vh0:
+                                  w, hh = vw0, vh0
                               if a in (0, 1, 2) and pid in (0, 1):
                                   handle_cmd({"t": "touch", "a": a, "fx": fx / 65535, "fy": fy / 65535, "w": w, "h": hh, "pid": pid})
                       elif op == 0x1:
@@ -2355,7 +2358,7 @@ jobs:
           if __name__ == "__main__":
               if not TOKEN:
                   log("WARNING: PHONE_TOKEN not set, no auth")
-              log("phone_server v15.6 starting, port", PORT, "source pref", SOURCE_PREF)
+              log("phone_server v16.0 starting, port", PORT, "source pref", SOURCE_PREF)
               refresh_size()
               log("screen size", dev)
               threading.Thread(target=source_loop, daemon=True).start()
