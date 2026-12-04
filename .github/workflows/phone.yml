@@ -586,7 +586,7 @@ jobs:
 
           # ---------------------------------------------------------------- input
           KEYCODES = {"notif": 83, "back": 4, "home": 3, "recents": 187, "enter": 66, "del": 67, "power": 26, "up": 19, "down": 20,
-                      "vol_up": 24, "vol_down": 25}
+                      "left": 21, "right": 22, "vol_up": 24, "vol_down": 25}
 
 
           def ctrl_send(data):
@@ -3640,6 +3640,13 @@ jobs:
           adb wait-for-device
           for i in $(seq 1 60); do [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = "1" ] && break; sleep 2; done
           adb shell input keyevent 82 || true
+          # v18: mark the Android setup wizard as finished on every boot (fresh and restored),
+          # so the phone opens straight on the launcher instead of the "set up your phone" screen
+          adb shell settings put global device_provisioned 1 || true
+          adb shell settings put secure user_setup_complete 1 || true
+          adb shell settings put global user_setup_complete 1 || true
+          adb shell settings put secure show_first_run_dialog 0 2>/dev/null || true
+          adb shell input keyevent KEYCODE_HOME || true
           adb shell settings put global stay_on_while_plugged_in 7 || true
           adb shell settings put system screen_off_timeout 2147483647 || true
           {
