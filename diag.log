@@ -1,0 +1,15 @@
+=== device diagnostics ===
+google/sdk_gphone64_x86_64/emu64xa:15/AE3A.240806.036/12592187:user/release-keys
+35
+x86_64
+package:com.google.android.apps.nexuslauncher
+package:com.android.settings
+package:com.android.settings.auto_generated_rro_product__
+package:com.android.vending
+package:com.google.android.gms
+package:com.google.android.gms.supervision
+priority=1 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=true
+com.android.settings/.homepage.SettingsHomepageActivity
+priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=true
+com.android.vending/.AssetBrowserActivity
+Physical size: 1080x2400

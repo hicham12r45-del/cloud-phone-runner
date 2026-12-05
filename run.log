@@ -1,0 +1,36 @@
+run.sh started Sat Dec  5 13:21:03 UTC 2026
+restoring into /home/runner/.android/avd/test.avd/userdata-qemu.img
+Warning : decompression does not support multi-threading
+6208 -rw-r--r-- 1 runner runner 6356992 Dec  5 13:21 /home/runner/.android/avd/test.avd/userdata-qemu.img
+restored phone booted
+=== device diagnostics ===
+google/sdk_gphone64_x86_64/emu64xa:15/AE3A.240806.036/12592187:user/release-keys
+35
+x86_64
+package:com.google.android.apps.nexuslauncher
+package:com.android.settings
+package:com.android.settings.auto_generated_rro_product__
+package:com.android.vending
+package:com.google.android.gms
+package:com.google.android.gms.supervision
+priority=1 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=true
+com.android.settings/.homepage.SettingsHomepageActivity
+priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=true
+com.android.vending/.AssetBrowserActivity
+Physical size: 1080x2400
+Package com.android.settings new state: enabled
+Package com.android.vending new state: enabled
+-rw-r--r-- 1 runner runner 90980 Dec  5 13:19 /tmp/scrcpy-server.jar
+status: {"source": "scrcpy", "err": "", "frames": 5, "bytes": 3946, "idle": 0.3, "clients": 0, "control": true, "saver": false, "root": false, "time": {"end": 0, "now": 1796476901}, "recording": false, "level": "low", "auto": true, "qdelay": null, "screen": [1080, 2400], "log": "13:21:38 phone_server v16.0 
+[server] INFO: Device: [Google] google sdk_gphone64_x86_64 (Android 15)
+13:21:38 phone_server v16.0 starting, port 8080 source pref auto
+13:21:38 screen size {'pw': 1080, 'ph': 2400}
+13:21:38 scrcpy encoder variant 0
+13:21:38 scrcpy cmd: shell CLASSPATH=/data/local/tmp/scrcpy-server.jar app_process / com.genymobile.scrcpy.Server 3.3.4 log_level=info tunnel_forward=true audio=false control=true raw_stream=true cleanup=false stay_awake=false power_off_on_close=false max_size=640 video_bit_rate=400000 max_fps=15 video_codec=h264 video_codec_options=i-frame-interval:int=2,profile:int=1,level:int=512,repeat-previous-frame-after:long=200000
+13:21:40 scrcpy video connected
+apply_config: nothing to apply
+idle for 45 min, stopping
+stop requested (app, page or idle)
+6208 -rw-r--r-- 1 runner runner 6356992 Dec  5 13:21 /home/runner/.android/avd/test.avd/userdata-qemu.img
+encrypted size: 0 MB in 1 part(s)
+Saved 0 MB (Android 35).
