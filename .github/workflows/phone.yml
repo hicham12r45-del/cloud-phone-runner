@@ -3622,7 +3622,7 @@ jobs:
             ls -la "$AVDDIR" 2>&1 | head -40
             QI=$(command -v qemu-img || ls "${ANDROID_HOME:-$ANDROID_SDK_ROOT}"/emulator/qemu-img 2>/dev/null | head -1)
             if [ -n "$QI" ]; then
-              for q in "$AVDDIR"/userdata-qemu.img.qcow2; do [ -f "$q" ] && timeout 30 "$QI" info --backing-chain "$q" 2>&1 | head -15; done
+              for q in "$AVDDIR"/userdata-qemu.img.qcow2 "$AVDDIR"/encryptionkey.img.qcow2; do [ -f "$q" ] && timeout 30 "$QI" info --backing-chain "$q" 2>&1 | head -15; done
             else echo "qemu-img not found"; fi
             echo "emulator processes: $(pgrep -fc qemu-system 2>/dev/null)"; adb devices 2>&1 | head -5
             echo "emulator2.log (last 25):"; tail -n 25 /tmp/emulator2.log 2>/dev/null
@@ -3664,9 +3664,9 @@ jobs:
             echo "avd folder before restore:"; ls -la "$AVDDIR"
             stage "unpacking saved data"
             set -o pipefail
-            if [ "$(cat "$WORK/restore/format" 2>/dev/null)" = "tar2" ]; then
+            if [ "$(cat "$WORK/restore/format" 2>/dev/null)" = "tar3" ] || [ "$(cat "$WORK/restore/format" 2>/dev/null)" = "tar2" ]; then
               # v19.1 format: tar of userdata-qemu.img + userdata-qemu.img.qcow2 (the emulator keeps the real data in the qcow2 overlay)
-              rm -f "$AVDDIR"/userdata-qemu.img "$AVDDIR"/userdata-qemu.img.qcow2
+              rm -f "$AVDDIR"/userdata-qemu.img "$AVDDIR"/userdata-qemu.img.qcow2 "$AVDDIR"/encryptionkey.img "$AVDDIR"/encryptionkey.img.qcow2 "$AVDDIR"/cache.img "$AVDDIR"/cache.img.qcow2
               if ! cat "$WORK"/restore/part.* | openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 -pass env:SAVE_KEY | zstd -d -c -T0 | tar -xS -C "$AVDDIR" 2>/tmp/dd.log; then
                 tail -3 /tmp/dd.log
                 set +o pipefail
@@ -3892,8 +3892,14 @@ jobs:
           TAG="phone-save-${API}-${NAME}-${TS}"
           SIZE=$(stat -c %s "$IMG")
           AVDDIR=$(dirname "$IMG")
-          FILES="userdata-qemu.img"
-          [ -f "$AVDDIR/userdata-qemu.img.qcow2" ] && FILES="$FILES userdata-qemu.img.qcow2"
+          # v19.3: /data is encrypted and its key lives in encryptionkey.img(.qcow2); without it a restored userdata never boots.
+          # Save every disk that belongs to the data partition: userdata, encryption key, cache (each .img plus its .qcow2 overlay).
+          FILES=""
+          for f in userdata-qemu.img userdata-qemu.img.qcow2 encryptionkey.img encryptionkey.img.qcow2 cache.img cache.img.qcow2; do
+            [ -f "$AVDDIR/$f" ] && FILES="$FILES $f"
+          done
+          FILES="${FILES# }"
+          case " $FILES " in *" encryptionkey.img "*) ;; *) echo "WARNING: encryptionkey.img not found, the save may not boot";; esac
           echo "saving files: $FILES"
           ls -la "$AVDDIR"
           prog "Compressing and encrypting..."
@@ -3904,7 +3910,7 @@ jobs:
           set +o pipefail
           printf 'phone-ok' | openssl enc -aes-256-cbc -pbkdf2 -iter 100000 -salt -pass env:SAVE_KEY > "$OUT/check.enc"
           echo "$SIZE" > "$OUT/size"
-          echo "tar2" > "$OUT/format"
+          echo "tar3" > "$OUT/format"
           ( cd "$OUT" && sha256sum part.* check.enc size format > sha256sums.txt )
           TOTAL=$(du -cb "$OUT"/part.* | tail -1 | cut -f1)
           # size guard: a real phone with Google sign-in and apps is far bigger than this. Never replace a good save with an empty one.
@@ -3960,6 +3966,9 @@ jobs:
           ( cd "$D" && sha256sum -c sha256sums.txt >/dev/null 2>&1 ) || die "The saved phone is incomplete or corrupted (checksum mismatch)."
           if [ "$(openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 -pass env:SAVE_KEY -in "$D/check.enc" 2>/dev/null)" != "phone-ok" ]; then
             die "Wrong password for the saved phone. Use the same password you used when it was saved."
+          fi
+          if [ "$(cat "$D/format" 2>/dev/null)" = "tar2" ] && [ "${ALLOW_OLD_SAVE:-no}" != "yes" ]; then
+            die "This saved phone was made by an older version (v19.1 or earlier) without the encryption key, so it cannot start. Start a fresh phone, then Stop and save again."
           fi
           touch "$D/ok"
           echo "download ok: $(du -sh "$D" | cut -f1)"
