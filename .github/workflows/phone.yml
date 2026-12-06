@@ -3619,14 +3619,30 @@ jobs:
             shutdown_emulator
             rm -f "$IMG"
             SIZE=$(cat "$WORK/restore/size")
+            AVDDIR=$(dirname "$IMG")
+            echo "avd folder before restore:"; ls -la "$AVDDIR"
             set -o pipefail
-            if ! cat "$WORK"/restore/part.* | openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 -pass env:SAVE_KEY | zstd -d -c -T0 | dd of="$IMG" bs=4M conv=sparse 2>/tmp/dd.log; then
-              tail -3 /tmp/dd.log
-              SAVE_ENABLED=no
-              fail "Restore failed while unpacking the saved phone. The saved copy was not touched."
+            if [ "$(cat "$WORK/restore/format" 2>/dev/null)" = "tar2" ]; then
+              # v19.1 format: tar of userdata-qemu.img + userdata-qemu.img.qcow2 (the emulator keeps the real data in the qcow2 overlay)
+              rm -f "$AVDDIR"/userdata-qemu.img "$AVDDIR"/userdata-qemu.img.qcow2
+              if ! cat "$WORK"/restore/part.* | openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 -pass env:SAVE_KEY | zstd -d -c -T0 | tar -xS -C "$AVDDIR" 2>/tmp/dd.log; then
+                tail -3 /tmp/dd.log
+                SAVE_ENABLED=no
+                fail "Restore failed while unpacking the saved phone. The saved copy was not touched."
+              fi
+              set +o pipefail
+            else
+              # old format (v19 and before): a single raw image. Those saves hold almost nothing, but restore them anyway.
+              rm -f "$IMG"
+              if ! cat "$WORK"/restore/part.* | openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 -pass env:SAVE_KEY | zstd -d -c -T0 | dd of="$IMG" bs=4M conv=sparse 2>/tmp/dd.log; then
+                tail -3 /tmp/dd.log
+                SAVE_ENABLED=no
+                fail "Restore failed while unpacking the saved phone. The saved copy was not touched."
+              fi
+              set +o pipefail
+              truncate -s "$SIZE" "$IMG"
             fi
-            set +o pipefail
-            truncate -s "$SIZE" "$IMG"
+            echo "avd folder after restore:"; ls -la "$AVDDIR"
             rm -rf "$WORK/restore"
             ls -ls "$IMG"
             EMU="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/emulator/emulator"; [ -x "$EMU" ] || EMU=$(command -v emulator)
@@ -3779,7 +3795,7 @@ jobs:
             bash /tmp/publish.sh save_failed "Could not find the data image, nothing was saved." || true
             exit 0
           fi
-          ls -ls "$IMG"
+          echo "avd folder before save:"; ls -la "$(dirname "$IMG")"
           if ! bash /tmp/save_phone.sh "$IMG" "$API" "$WORK"; then
             bash /tmp/publish.sh save_failed "$(cat /tmp/save_msg 2>/dev/null || echo 'Saving failed. The previous saved phone, if any, was kept.')" || true
             exit 0
@@ -3800,16 +3816,27 @@ jobs:
           TS=$(date +%s)
           TAG="phone-save-${API}-${NAME}-${TS}"
           SIZE=$(stat -c %s "$IMG")
+          AVDDIR=$(dirname "$IMG")
+          FILES="userdata-qemu.img"
+          [ -f "$AVDDIR/userdata-qemu.img.qcow2" ] && FILES="$FILES userdata-qemu.img.qcow2"
+          echo "saving files: $FILES"
+          ls -la "$AVDDIR"
           prog "Compressing and encrypting..."
           set -o pipefail
-          if ! zstd -c -T0 -3 "$IMG" | openssl enc -aes-256-cbc -pbkdf2 -iter 100000 -salt -pass env:SAVE_KEY | split -b 1900M -d -a 3 - "$OUT/part."; then
+          if ! tar -cS -C "$AVDDIR" $FILES | zstd -c -T0 -3 | openssl enc -aes-256-cbc -pbkdf2 -iter 100000 -salt -pass env:SAVE_KEY | split -b 1900M -d -a 3 - "$OUT/part."; then
             msg "Compression failed. The previous saved phone, if any, was kept."; exit 1
           fi
           set +o pipefail
           printf 'phone-ok' | openssl enc -aes-256-cbc -pbkdf2 -iter 100000 -salt -pass env:SAVE_KEY > "$OUT/check.enc"
           echo "$SIZE" > "$OUT/size"
-          ( cd "$OUT" && sha256sum part.* check.enc size > sha256sums.txt )
+          echo "tar2" > "$OUT/format"
+          ( cd "$OUT" && sha256sum part.* check.enc size format > sha256sums.txt )
           TOTAL=$(du -cb "$OUT"/part.* | tail -1 | cut -f1)
+          # size guard: a real phone with Google sign-in and apps is far bigger than this. Never replace a good save with an empty one.
+          MIN_MB="${MIN_SAVE_MB:-50}"
+          if [ "$TOTAL" -lt $(( MIN_MB * 1048576 )) ]; then
+            msg "The saved data looks empty ($(( TOTAL / 1024 )) KB), so it was NOT saved and the previous save was kept."; exit 1
+          fi
           NPARTS=$(ls "$OUT"/part.* | wc -l)
           MB=$(( TOTAL / 1048576 ))
           echo "encrypted size: ${MB} MB in ${NPARTS} part(s)"
@@ -3817,7 +3844,7 @@ jobs:
           gh release create "$TAG" --repo "$REPO" --target "$BRANCH" --title "Saved phone ${NAME} Android $API" \
             --notes "Encrypted phone data (Android API $API, saved $(date -u +%FT%TZ)). Needs the phone password to restore." >/dev/null || { msg "Could not create the release. Previous save kept."; exit 1; }
           N=0
-          for f in "$OUT/check.enc" "$OUT/size" "$OUT/sha256sums.txt" "$OUT"/part.*; do
+          for f in "$OUT/check.enc" "$OUT/size" "$OUT/format" "$OUT/sha256sums.txt" "$OUT"/part.*; do
             N=$((N+1))
             ok=0
             for try in 1 2 3 4; do
@@ -3828,7 +3855,7 @@ jobs:
               gh release delete "$TAG" --repo "$REPO" --cleanup-tag -y >/dev/null 2>&1 || true
               msg "Upload failed ($(basename "$f")). Previous save kept."; exit 1
             fi
-            prog "Uploading... $N of $((NPARTS+3)) files"
+            prog "Uploading... $N of $((NPARTS+4)) files"
           done
           # new save is complete: remove older saves for this Android version
           PAT_OLD="^phone-save-${API}-${NAME}-[0-9]+$"
