@@ -3588,9 +3588,14 @@ jobs:
 
           find_img() { find "$HOME/.android/avd" -name userdata-qemu.img 2>/dev/null | head -1; }
 
+          # v19.2: bounded. $1 = max seconds (default 240). 0 = booted, 1 = timeout, 2 = emulator process died
           wait_boot() {
-            adb wait-for-device
-            for i in $(seq 1 120); do [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ] && return 0; sleep 2; done
+            local max="${1:-240}" t=0
+            while [ "$t" -lt "$max" ]; do
+              if ! emu_running && [ "$t" -ge 20 ]; then return 2; fi
+              [ "$(timeout 15 adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ] && return 0
+              sleep 3; t=$((t+3))
+            done
             return 1
           }
 
@@ -3609,26 +3614,63 @@ jobs:
           }
 
           # ------------------------------------------------------------------ restore
+          rdiag() {
+            # v19.2: everything that helps to see why a restore went wrong, written to run.log (published to the phone-status branch)
+            echo "---- restore diagnostics ($1) $(date) ----"
+            df -h / /mnt 2>/dev/null | head -5
+            free -m 2>/dev/null | head -3
+            ls -la "$AVDDIR" 2>&1 | head -40
+            QI=$(command -v qemu-img || ls "${ANDROID_HOME:-$ANDROID_SDK_ROOT}"/emulator/qemu-img 2>/dev/null | head -1)
+            if [ -n "$QI" ]; then
+              for q in "$AVDDIR"/userdata-qemu.img.qcow2; do [ -f "$q" ] && timeout 30 "$QI" info --backing-chain "$q" 2>&1 | head -15; done
+            else echo "qemu-img not found"; fi
+            echo "emulator processes: $(pgrep -fc qemu-system 2>/dev/null)"; adb devices 2>&1 | head -5
+            echo "emulator2.log (last 25):"; tail -n 25 /tmp/emulator2.log 2>/dev/null
+          }
           if [ "${RESTORE_PHONE:-no}" = "yes" ]; then
-            bash /tmp/publish.sh restoring "Restoring the saved phone..." || true
-            [ -f "$WORK/restore/ok" ] || fail "Saved phone was not downloaded"
+            MAINPID=$$
+            RSTART=$(date +%s)
+            AVDDIR=$(dirname "$(find_img)")
+            echo "start download check" > /tmp/restore_stage
+            # v19.2: progress publisher + hard limit. While restoring it is the only publisher, so a hang shows where it stopped.
+            (
+              while true; do
+                sleep 40
+                EL=$(( $(date +%s) - RSTART ))
+                if [ "$EL" -gt 900 ]; then
+                  echo "Restore did not finish in 15 minutes (stuck at: $(cat /tmp/restore_stage 2>/dev/null)). The saved copy was not touched." > /tmp/fail_msg
+                  rdiag "timeout" >> /tmp/run.log 2>&1
+                  bash /tmp/publish.sh failed "$(cat /tmp/fail_msg)" || true
+                  kill -9 "$MAINPID" 2>/dev/null
+                  exit 0
+                fi
+                bash /tmp/publish.sh restoring "Restoring: $(cat /tmp/restore_stage 2>/dev/null) (${EL}s)" || true
+              done
+            ) &
+            TICKER=$!
+            stage() { echo "$1" > /tmp/restore_stage; echo "[restore +$(( $(date +%s) - RSTART ))s] $1"; }
+            stop_ticker() { kill "$TICKER" 2>/dev/null; wait "$TICKER" 2>/dev/null; }
+            rfail() { stop_ticker; SAVE_ENABLED=no; fail "$1"; }
+            [ -f "$WORK/restore/ok" ] || rfail "Saved phone was not downloaded"
             IMG=$(find_img)
-            [ -n "$IMG" ] || fail "Could not find the emulator data image"
-            echo "restoring into $IMG"
-            wait_boot || true
+            [ -n "$IMG" ] || rfail "Could not find the emulator data image"
+            AVDDIR=$(dirname "$IMG")
+            stage "waiting for the blank emulator"
+            wait_boot 240; echo "first boot wait result: $?"
+            stage "shutting the blank emulator down"
             shutdown_emulator
             rm -f "$IMG"
             SIZE=$(cat "$WORK/restore/size")
-            AVDDIR=$(dirname "$IMG")
             echo "avd folder before restore:"; ls -la "$AVDDIR"
+            stage "unpacking saved data"
             set -o pipefail
             if [ "$(cat "$WORK/restore/format" 2>/dev/null)" = "tar2" ]; then
               # v19.1 format: tar of userdata-qemu.img + userdata-qemu.img.qcow2 (the emulator keeps the real data in the qcow2 overlay)
               rm -f "$AVDDIR"/userdata-qemu.img "$AVDDIR"/userdata-qemu.img.qcow2
               if ! cat "$WORK"/restore/part.* | openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 -pass env:SAVE_KEY | zstd -d -c -T0 | tar -xS -C "$AVDDIR" 2>/tmp/dd.log; then
                 tail -3 /tmp/dd.log
-                SAVE_ENABLED=no
-                fail "Restore failed while unpacking the saved phone. The saved copy was not touched."
+                set +o pipefail
+                rfail "Restore failed while unpacking the saved phone. The saved copy was not touched."
               fi
               set +o pipefail
             else
@@ -3636,24 +3678,57 @@ jobs:
               rm -f "$IMG"
               if ! cat "$WORK"/restore/part.* | openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 -pass env:SAVE_KEY | zstd -d -c -T0 | dd of="$IMG" bs=4M conv=sparse 2>/tmp/dd.log; then
                 tail -3 /tmp/dd.log
-                SAVE_ENABLED=no
-                fail "Restore failed while unpacking the saved phone. The saved copy was not touched."
+                set +o pipefail
+                rfail "Restore failed while unpacking the saved phone. The saved copy was not touched."
               fi
               set +o pipefail
               truncate -s "$SIZE" "$IMG"
             fi
             echo "avd folder after restore:"; ls -la "$AVDDIR"
             rm -rf "$WORK/restore"
-            ls -ls "$IMG"
+            stage "unpacked, checking the files"
+            rdiag "after unpack"
             EMU="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/emulator/emulator"; [ -x "$EMU" ] || EMU=$(command -v emulator)
-            AVDNAME=$(basename "$(dirname "$IMG")" .avd)
-            nohup "$EMU" -avd "$AVDNAME" $EMU_OPTS > /tmp/emulator2.log 2>&1 &
-            sleep 5
-            wait_boot || { tail -20 /tmp/emulator2.log; SAVE_ENABLED=no; fail "The restored phone did not boot. The saved copy was not touched."; }
+            AVDNAME=$(basename "$AVDDIR" .avd)
+            # v19.2: make sure the overlay points at the restored base image (same path), and that no stale lock blocks the launch
+            QI=$(command -v qemu-img || ls "${ANDROID_HOME:-$ANDROID_SDK_ROOT}"/emulator/qemu-img 2>/dev/null | head -1)
+            QC="$AVDDIR/userdata-qemu.img.qcow2"
+            if [ -n "$QI" ] && [ -f "$QC" ]; then
+              BF=$(timeout 30 "$QI" info --output=json "$QC" 2>/dev/null | python3 -c 'import sys,json; print(json.load(sys.stdin).get("full-backing-filename",""))' 2>/dev/null || true)
+              echo "qcow2 backing file: ${BF:-none}"
+              if [ -n "$BF" ] && [ "$BF" != "$AVDDIR/userdata-qemu.img" ]; then
+                echo "rebasing qcow2 onto $AVDDIR/userdata-qemu.img"
+                timeout 60 "$QI" rebase -u -F raw -b "$AVDDIR/userdata-qemu.img" "$QC" 2>&1 | tail -3
+              fi
+            fi
+            launch2() {
+              pkill -9 -f 'qemu-system' 2>/dev/null; sleep 2
+              rm -f "$AVDDIR"/*.lock "$AVDDIR"/multiinstance.lock 2>/dev/null
+              rm -rf "$AVDDIR"/*.lock 2>/dev/null
+              timeout 20 adb kill-server >/dev/null 2>&1; sleep 1; timeout 20 adb start-server >/dev/null 2>&1
+              nohup "$EMU" -avd "$AVDNAME" $EMU_OPTS > /tmp/emulator2.log 2>&1 &
+              sleep 5
+              wait_boot "${RESTORE_BOOT_WAIT:-300}"
+            }
+            stage "starting the restored phone (try 1)"
+            launch2; R1=$?
+            if [ "$R1" != 0 ]; then
+              echo "restored phone: try 1 failed (code $R1)"
+              rdiag "try 1 failed" 
+              cp /tmp/emulator2.log /tmp/emulator2-try1.log 2>/dev/null
+              stage "starting the restored phone (try 2)"
+              launch2; R2=$?
+              if [ "$R2" != 0 ]; then
+                echo "restored phone: try 2 failed (code $R2)"
+                rdiag "try 2 failed"
+                rfail "The restored phone did not boot (code $R1/$R2). The saved copy was not touched. See run.log on the phone-status branch."
+              fi
+            fi
+            stop_ticker
             echo "restored phone booted"
           fi
 
-          adb wait-for-device
+          timeout 300 adb wait-for-device
           for i in $(seq 1 60); do [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = "1" ] && break; sleep 2; done
           adb shell input keyevent 82 || true
           # v18: mark the Android setup wizard as finished on every boot (fresh and restored),
