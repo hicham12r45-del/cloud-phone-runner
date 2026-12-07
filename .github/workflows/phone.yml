@@ -3687,11 +3687,15 @@ jobs:
               truncate -s "$SIZE" "$IMG"
             fi
             # v19.4: put the saved adb key pair back (it came out of the tar in the avd folder) so the restored guest trusts this host
-            if [ -f "$AVDDIR/adbkey" ] && [ -f "$AVDDIR/adbkey.pub" ]; then
-              mkdir -p "$HOME/.android"; mv -f "$AVDDIR/adbkey" "$AVDDIR/adbkey.pub" "$HOME/.android/"; chmod 600 "$HOME/.android/adbkey"
-              echo "restored adb key pair"
+            if [ -f "$AVDDIR/adbkey" ]; then
+              mkdir -p "$HOME/.android"
+              mv -f "$AVDDIR/adbkey" "$HOME/.android/adbkey"; chmod 600 "$HOME/.android/adbkey"
+              if [ -f "$AVDDIR/adbkey.pub" ]; then mv -f "$AVDDIR/adbkey.pub" "$HOME/.android/adbkey.pub"; else rm -f "$HOME/.android/adbkey.pub"; timeout 20 adb pubkey "$HOME/.android/adbkey" > "$HOME/.android/adbkey.pub" 2>/dev/null || true; fi
+              # the adb server must reload the key, and must not hold the key of the blank first boot
+              timeout 20 adb kill-server >/dev/null 2>&1 || true
+              echo "restored adb key (pub: $([ -s "$HOME/.android/adbkey.pub" ] && echo yes || echo no))"
             else
-              echo "WARNING: no adb key pair in the save, the restored phone may stay unauthorized"
+              echo "WARNING: no adb key in the save, the restored phone may stay unauthorized"
             fi
             echo "avd folder after restore:"; ls -la "$AVDDIR"
             rm -rf "$WORK/restore"
