@@ -107,6 +107,7 @@ jobs:
           if [ -f /tmp/run.log ]; then tail -n 60 /tmp/run.log > run.log; git add run.log; fi
           # v19.6: qemu's own log and memory/disk state, so an emulator crash is diagnosable from the app
           if [ -f /tmp/emulator2.log ]; then tail -n 40 /tmp/emulator2.log > emulator.log; git add emulator.log; fi
+          CN=0; for cf in /tmp/emulator2-crash*.log; do [ -f "$cf" ] || continue; CN=$((CN+1)); tail -n 40 "$cf" > "emulator-crash$CN.log"; git add "emulator-crash$CN.log"; done
           { free -m; echo; df -h; } > sysinfo.txt 2>&1; git add sysinfo.txt
           # remove the phone password (raw and URL-encoded) from every text file before it is pushed to the public branch
           python3 - <<'SCRUB'
@@ -530,8 +531,23 @@ jobs:
                   if not did and all(bad.get(n, 0) >= 3 for n in prefs):
                       hub.err = "H.264 sources failed, use polling mode"
                       hub.source = "none"
-                      log("all H.264 sources failed, giving up (polling fallback stays available)")
-                      return
+                      log("all H.264 sources failed, polling fallback stays available; will retry when the device returns")
+                      # v19.7: an emulator crash takes the device away and the run.sh watchdog brings it back.
+                      # Do not give up for good: wait for the device and a completed boot, then try again.
+                      while True:
+                          time.sleep(15)
+                          try:
+                              out = adb("shell", "getprop", "sys.boot_completed", timeout=10).strip()
+                          except Exception:
+                              continue
+                          if out == "1":
+                              log("device is back and booted, retrying H.264 sources")
+                              bad = {}
+                              hub.err = ""
+                              hub.source = ""
+                              time.sleep(5)
+                              break
+                      continue
                   time.sleep(0.2 if hub.restarting else 1)
 
 
@@ -3669,7 +3685,8 @@ jobs:
             echo "avd folder before restore:"; ls -la "$AVDDIR"
             stage "unpacking saved data"
             set -o pipefail
-            if [ "$(cat "$WORK/restore/format" 2>/dev/null)" = "tar4" ] || [ "$(cat "$WORK/restore/format" 2>/dev/null)" = "tar3" ] || [ "$(cat "$WORK/restore/format" 2>/dev/null)" = "tar2" ]; then
+            FMT="$(cat "$WORK/restore/format" 2>/dev/null)"
+            if [ "$FMT" = "tar5" ] || [ "$FMT" = "tar4" ] || [ "$FMT" = "tar3" ] || [ "$FMT" = "tar2" ]; then
               # v19.1 format: tar of userdata-qemu.img + userdata-qemu.img.qcow2 (the emulator keeps the real data in the qcow2 overlay)
               rm -f "$AVDDIR"/userdata-qemu.img "$AVDDIR"/userdata-qemu.img.qcow2 "$AVDDIR"/encryptionkey.img "$AVDDIR"/encryptionkey.img.qcow2 "$AVDDIR"/cache.img "$AVDDIR"/cache.img.qcow2
               if ! cat "$WORK"/restore/part.* | openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 -pass env:SAVE_KEY | zstd -d -c -T0 | tar -xS -C "$AVDDIR" 2>/tmp/dd.log; then
@@ -3706,16 +3723,31 @@ jobs:
             rdiag "after unpack"
             EMU="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/emulator/emulator"; [ -x "$EMU" ] || EMU=$(command -v emulator)
             AVDNAME=$(basename "$AVDDIR" .avd)
-            # v19.2: make sure the overlay points at the restored base image (same path), and that no stale lock blocks the launch
+            # v19.7: boot on self-contained disks, the same shape a fresh boot has. New saves (tar5) already ship
+            # flat images; older saves carried qemu overlays, so collapse those into the base image here. Then give
+            # each disk a fresh empty overlay. The saved copy on GitHub is never touched by any of this.
             QI=$(command -v qemu-img || ls "${ANDROID_HOME:-$ANDROID_SDK_ROOT}"/emulator/qemu-img 2>/dev/null | head -1)
-            QC="$AVDDIR/userdata-qemu.img.qcow2"
-            if [ -n "$QI" ] && [ -f "$QC" ]; then
-              BF=$(timeout 30 "$QI" info --output=json "$QC" 2>/dev/null | python3 -c 'import sys,json; print(json.load(sys.stdin).get("full-backing-filename",""))' 2>/dev/null || true)
-              echo "qcow2 backing file: ${BF:-none}"
-              if [ -n "$BF" ] && [ "$BF" != "$AVDDIR/userdata-qemu.img" ]; then
-                echo "rebasing qcow2 onto $AVDDIR/userdata-qemu.img"
-                timeout 60 "$QI" rebase -u -F raw -b "$AVDDIR/userdata-qemu.img" "$QC" 2>&1 | tail -3
+            flatten_one() { # $1 = base path, $2 = format (qcow2 for userdata, raw for the small disks)
+              local B="$1" F="$2" T="$1.v197"
+              if [ -f "$B.qcow2" ]; then
+                [ -n "$QI" ] || { echo "qemu-img not found, cannot prepare the restored disks"; return 1; }
+                stage "collapsing the saved overlay of $(basename "$B") into a flat image"
+                timeout 600 "$QI" convert -O "$F" "$B.qcow2" "$T" || return 1
+                [ -s "$T" ] || return 1
+                mv "$T" "$B"; rm -f "$B.qcow2"
               fi
+              [ -f "$B" ] || return 1
+              if [ ! -f "$B.qcow2" ]; then
+                timeout 120 "$QI" create -f qcow2 -b "$B" -F "$F" "$B.qcow2" >/dev/null 2>&1 || { echo "could not create a fresh overlay for $(basename "$B")"; return 1; }
+              fi
+              return 0
+            }
+            flatten_one "$AVDDIR/userdata-qemu.img" qcow2 || rfail "The saved phone could not be prepared (data disk). The saved copy was not touched."
+            if [ -f "$AVDDIR/encryptionkey.img" ] || [ -f "$AVDDIR/encryptionkey.img.qcow2" ]; then
+              flatten_one "$AVDDIR/encryptionkey.img" raw || rfail "The saved phone could not be prepared (encryption key disk). The saved copy was not touched."
+            fi
+            if [ -f "$AVDDIR/cache.img" ] || [ -f "$AVDDIR/cache.img.qcow2" ]; then
+              flatten_one "$AVDDIR/cache.img" raw || rfail "The saved phone could not be prepared (cache disk). The saved copy was not touched."
             fi
             launch2() {
               pkill -9 -f 'qemu-system' 2>/dev/null; sleep 2
@@ -3948,15 +3980,34 @@ jobs:
           export GH_TOKEN="$GH_PUSH_TOKEN"
           TS=$(date +%s)
           TAG="phone-save-${API}-${NAME}-${TS}"
-          SIZE=$(stat -c %s "$IMG")
+          SIZE=$(stat -c %s "$AVDDIR/userdata-qemu.img" 2>/dev/null || echo 0)
           AVDDIR=$(dirname "$IMG")
           # v19.3: /data is encrypted and its key lives in encryptionkey.img(.qcow2); without it a restored userdata never boots.
           # Save every disk that belongs to the data partition: userdata, encryption key, cache (each .img plus its .qcow2 overlay).
+          # v19.7: ship self-contained disks (format tar5). qemu overlays are collapsed here, so a restore boots
+          # on flat disks plus a fresh overlay, exactly the shape a fresh boot has. Restores of overlay-bearing
+          # saves crash qemu minutes in (observed on ubuntu-26.04, emulator 37.3.10); flat restores do not.
+          # Fail-safe: any failure here aborts before upload, and the previous save is only deleted after a full upload.
+          QI=$(command -v qemu-img || ls "${ANDROID_HOME:-$ANDROID_SDK_ROOT}"/emulator/qemu-img 2>/dev/null | head -1)
+          FLAT="$WORK/flat"; rm -rf "$FLAT"; mkdir -p "$FLAT"
+          flatten_save() { # $1 = file name, $2 = output format
+            local B="$AVDDIR/$1" SRC
+            [ -f "$B" ] || [ -f "$B.qcow2" ] || return 0
+            SRC="$B"; [ -f "$B.qcow2" ] && SRC="$B.qcow2"   # the overlay holds the live data; convert collapses the chain
+            [ -n "$QI" ] || { echo "qemu-img not found, cannot prepare $1"; return 1; }
+            timeout 900 "$QI" convert -O "$2" "$SRC" "$FLAT/$1" || { echo "could not prepare $1 for saving"; return 1; }
+            [ -s "$FLAT/$1" ] || { echo "preparing $1 produced an empty file"; return 1; }
+            if [ "$2" = qcow2 ] && ! timeout 300 "$QI" check "$FLAT/$1" >/dev/null 2>&1; then echo "prepared $1 failed its integrity check"; return 1; fi
+            echo "prepared $1 ($(stat -c %s "$FLAT/$1") bytes)"
+          }
           FILES=""
-          for f in userdata-qemu.img userdata-qemu.img.qcow2 encryptionkey.img encryptionkey.img.qcow2 cache.img cache.img.qcow2; do
-            [ -f "$AVDDIR/$f" ] && FILES="$FILES $f"
+          for spec in "userdata-qemu.img qcow2" "encryptionkey.img raw" "cache.img raw"; do
+            set -- $spec
+            flatten_save "$1" "$2" || { msg "Could not prepare the phone data for saving ($1). The previous saved phone, if any, was kept."; exit 1; }
+            [ -f "$FLAT/$1" ] && FILES="$FILES $1"
           done
           FILES="${FILES# }"
+          [ -n "$FILES" ] || { msg "Nothing to save. The previous saved phone, if any, was kept."; exit 1; }
           case " $FILES " in *" encryptionkey.img "*) ;; *) echo "WARNING: encryptionkey.img not found, the save may not boot";; esac
           # v19.4: the guest only trusts the adb key of the session that made the data (/data/misc/adb/adb_keys), so the host key pair is saved too
           ADBK=""
@@ -3966,13 +4017,13 @@ jobs:
           ls -la "$AVDDIR"
           prog "Compressing and encrypting..."
           set -o pipefail
-          if ! tar -cS -C "$AVDDIR" $FILES ${ADBK:+-C "$HOME/.android" $ADBK} | zstd -c -T0 -3 | openssl enc -aes-256-cbc -pbkdf2 -iter 100000 -salt -pass env:SAVE_KEY | split -b 1900M -d -a 3 - "$OUT/part."; then
+          if ! tar -cS -C "$FLAT" $FILES ${ADBK:+-C "$HOME/.android" $ADBK} | zstd -c -T0 -3 | openssl enc -aes-256-cbc -pbkdf2 -iter 100000 -salt -pass env:SAVE_KEY | split -b 1900M -d -a 3 - "$OUT/part."; then
             msg "Compression failed. The previous saved phone, if any, was kept."; exit 1
           fi
           set +o pipefail
           printf 'phone-ok' | openssl enc -aes-256-cbc -pbkdf2 -iter 100000 -salt -pass env:SAVE_KEY > "$OUT/check.enc"
           echo "$SIZE" > "$OUT/size"
-          echo "tar4" > "$OUT/format"
+          echo "tar5" > "$OUT/format"
           ( cd "$OUT" && sha256sum part.* check.enc size format > sha256sums.txt )
           TOTAL=$(du -cb "$OUT"/part.* | tail -1 | cut -f1)
           # size guard: a real phone with Google sign-in and apps is far bigger than this. Never replace a good save with an empty one.
@@ -3980,6 +4031,7 @@ jobs:
           if [ "$TOTAL" -lt $(( MIN_MB * 1048576 )) ]; then
             msg "The saved data looks empty ($(( TOTAL / 1024 )) KB), so it was NOT saved and the previous save was kept."; exit 1
           fi
+          rm -rf "$FLAT"
           NPARTS=$(ls "$OUT"/part.* | wc -l)
           MB=$(( TOTAL / 1048576 ))
           echo "encrypted size: ${MB} MB in ${NPARTS} part(s)"
