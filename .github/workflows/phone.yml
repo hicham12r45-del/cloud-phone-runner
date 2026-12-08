@@ -105,6 +105,9 @@ jobs:
           if [ -f /tmp/scrcpy.log ]; then tail -n 30 /tmp/scrcpy.log > scrcpy.log; git add scrcpy.log; fi
           if [ -f /tmp/diag.log ]; then tail -n 40 /tmp/diag.log > diag.log; git add diag.log; fi
           if [ -f /tmp/run.log ]; then tail -n 60 /tmp/run.log > run.log; git add run.log; fi
+          # v19.6: qemu's own log and memory/disk state, so an emulator crash is diagnosable from the app
+          if [ -f /tmp/emulator2.log ]; then tail -n 40 /tmp/emulator2.log > emulator.log; git add emulator.log; fi
+          { free -m; echo; df -h; } > sysinfo.txt 2>&1; git add sysinfo.txt
           # remove the phone password (raw and URL-encoded) from every text file before it is pushed to the public branch
           python3 - <<'SCRUB'
           import os, glob, urllib.parse
@@ -3799,6 +3802,36 @@ jobs:
           LAST=0
           CF_BIN=$(ls "${GITHUB_WORKSPACE:-.}/cloudflared" 2>/dev/null || find /home/runner/work -maxdepth 3 -name cloudflared -type f 2>/dev/null | head -1)
           TUN_CHECK=0; TUN_FAILS=0
+          # v19.6: emulator crash watchdog. If qemu dies mid-session, relaunch it on the same avd and let the
+          # session continue; the phone server keeps retrying scrcpy on its own and picks the video back up.
+          EMU="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/emulator/emulator"; [ -x "$EMU" ] || EMU=$(command -v emulator)
+          AVDNAME=$(basename "$(dirname "$(find_img)")" .avd)
+          CRASHES=0
+          restart_crashed() {
+            CRASHES=$((CRASHES+1))
+            echo "emulator watchdog: the phone process died, restarting it (try $CRASHES of 2) $(date)"
+            cp /tmp/emulator2.log "/tmp/emulator2-crash$CRASHES.log" 2>/dev/null
+            bash /tmp/publish.sh booting "The phone crashed, restarting it (try $CRASHES of 2)..." || true
+            pkill -9 -f 'qemu-system' 2>/dev/null; sleep 2
+            rm -rf "$HOME/.android/avd"/*.avd/*.lock 2>/dev/null
+            timeout 20 adb kill-server >/dev/null 2>&1; sleep 1; timeout 20 adb start-server >/dev/null 2>&1
+            nohup "$EMU" -avd "$AVDNAME" $EMU_OPTS > /tmp/emulator2.log 2>&1 &
+            sleep 5
+            if wait_boot 240; then
+              # same first-boot setup as a normal start, so the phone opens on the launcher
+              adb shell settings put global device_provisioned 1 >/dev/null 2>&1 || true
+              adb shell settings put secure user_setup_complete 1 >/dev/null 2>&1 || true
+              adb shell settings put global user_setup_complete 1 >/dev/null 2>&1 || true
+              adb shell settings put global stay_on_while_plugged_in 7 >/dev/null 2>&1 || true
+              adb shell settings put system screen_off_timeout 2147483647 >/dev/null 2>&1 || true
+              adb shell input keyevent KEYCODE_HOME >/dev/null 2>&1 || true
+              echo "emulator watchdog: the phone is back"
+              bash /tmp/publish.sh ready "The phone crashed and was restarted." || true
+              return 0
+            fi
+            echo "emulator watchdog: restart try $CRASHES did not boot"
+            return 1
+          }
           restart_tunnel() {
             # new quick tunnel; the URL changes, so publish it and the app switches to it
             [ -n "$CF_BIN" ] || { echo "tunnel watchdog: cloudflared binary not found"; return 1; }
@@ -3824,6 +3857,18 @@ jobs:
           while [ "$(date +%s)" -lt "$END" ] && [ ! -f /tmp/stop_requested ]; do
             sleep 5
             NOW=$(date +%s)
+            # v19.6: a dead emulator never idles until the timer again - restart it, or fail fast without saving
+            if ! emu_running; then
+              if [ "$CRASHES" -lt 2 ] && restart_crashed; then
+                LAST=0
+              else
+                CRASH_MSG="The phone crashed and could not be restarted. The saved phone was not touched, your previous save is still there."
+                echo "emulator watchdog: unrecoverable crash, ending the run without saving"
+                echo "$CRASH_MSG" > /tmp/fail_msg
+                bash /tmp/publish.sh failed "$CRASH_MSG" || true
+                exit 1
+              fi
+            fi
             # extend request from the page or the app (+N minutes, never past the job hard limit)
             if [ -f /tmp/extend_req ]; then
               EXTRA=$(tr -dc '0-9' < /tmp/extend_req | head -c 4); rm -f /tmp/extend_req
