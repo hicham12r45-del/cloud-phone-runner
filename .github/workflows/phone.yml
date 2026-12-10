@@ -236,6 +236,7 @@ jobs:
                   self.restarts = 0          # v19.9: how many times the video source was restarted (shown in live.json)
                   self.key_watch = False     # v19.10: a keyframe watchdog is already running for a viewer that joined with no GOP
                   self.last_msg = None       # v19.11: the newest access unit, repeated when the encoder goes quiet
+                  self.last_key_msg = None   # v19.12: the newest keyframe (SPS/PPS + IDR); a repeat of this always decodes
                   self.repeats = 0           # v19.11: how many times we re-sent the last frame to keep a viewer's decoder fed
                   self.last_key_try = 0.0    # v19.11: last time we asked for a keyframe because an attached viewer had none
 
@@ -304,6 +305,8 @@ jobs:
                       data = b"".join(n for _, n in au)
                       if key and self.sps and self.pps:
                           data = self.sps + self.pps + data
+                      if fmp4.clients or (fmp4.proc and fmp4.proc.poll() is None):
+                          fmp4.feed(data)          # v19.12: Annex-B in, fMP4 out for the <video> viewers
                       msg = (b"\x01" if key else b"\x00") + data
                       with self.lock:
                           self.last_msg = msg
@@ -312,6 +315,7 @@ jobs:
                           self.last_frame = time.time()
                           if key:
                               self.gop = [msg]
+                              self.last_key_msg = msg
                               self.gop_bytes = len(msg)
                           elif self.gop:
                               if self.gop_bytes > 12_000_000:
@@ -643,9 +647,12 @@ jobs:
                           idle = time.time() - hub.last_frame if hub.last_frame else 1e9
                       if not clients:
                           continue
-                      if idle > 1.0 and last:
+                      # v19.12: repeat the last KEYFRAME, not the last access unit. Repeating a delta cannot help a viewer
+                      # that has no key yet (the page drops it) and keeps a stuck viewer stuck; an IDR always decodes.
+                      kmsg = hub.last_key_msg
+                      if idle > 1.0 and (kmsg or last):
                           for c in clients:
-                              c.offer(last, False)      # offer() drops it for a client that has no key yet
+                              c.offer(kmsg or last, False)   # offer() drops it for a client that has no key yet
                           hub.repeats += 1
                       nokey = [c for c in clients if not getattr(c, "have_key", True)]
                       if nokey and idle < 3.0 and time.time() - hub.last_key_try > 10:
@@ -1096,6 +1103,8 @@ jobs:
                               elif t == "ack":
                                   c.on_ack(int(d.get("s", 0)))
                                   c.rx_info = d
+                              elif t == "key":
+                                  hub.want_key()          # v19.12: the page is configured but has drawn nothing
                               elif t == "preset":
                                   apply_preset(str(d.get("v", "auto")))
                               elif t == "touch":
@@ -2005,6 +2014,41 @@ jobs:
               return shutil.which("ffmpeg")
 
 
+          def _probe_avc_mime(init):
+              """v19.12: the MSE codec string that matches the real SPS, read from the init segment with ffprobe."""
+              import shutil as _sh, tempfile
+              fp = _sh.which("ffprobe")
+              if not fp:
+                  return 'video/mp4; codecs="avc1.42E01E"'
+              path = None
+              try:
+                  fd, path = tempfile.mkstemp(suffix=".mp4")
+                  with os.fdopen(fd, "wb") as f:
+                      f.write(init)
+                  out = subprocess.run([fp, "-hide_banner", "-loglevel", "error", "-select_streams", "v:0",
+                                        "-show_entries", "stream=profile,level", "-of", "csv=p=0", path],
+                                       capture_output=True, timeout=10).stdout.decode("utf-8", "replace").strip()
+                  parts = [x.strip() for x in out.split(",") if x.strip()]
+                  prof_s = parts[0].lower() if parts else ""
+                  lvl = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 30
+                  if "high" in prof_s:
+                      prof = 0x64
+                  elif "main" in prof_s:
+                      prof = 0x4D
+                  else:
+                      prof = 0x42
+                  cons = 0xE0 if prof in (0x42, 0x4D) else 0x00
+                  return 'video/mp4; codecs="avc1.%02X%02X%02X"' % (prof, cons, lvl)
+              except Exception:
+                  return 'video/mp4; codecs="avc1.42E01E"'
+              finally:
+                  if path:
+                      try:
+                          os.unlink(path)
+                      except Exception:
+                          pass
+
+
           class FfEnc:
               """One ffmpeg process: raw frames in, JPEGs or MPEG-TS out."""
               def __init__(self, key):
@@ -2133,6 +2177,162 @@ jobs:
               if hl not in (12, 16):
                   raise RuntimeError("screencap size mismatch (%d bytes for %dx%d)" % (len(raw), w, h))
               return w, h, ("bgra" if fm == 5 else "rgba"), memoryview(raw)[hl:]
+
+
+          class Fmp4Client:
+              """One /stream.mp4 viewer: a queue of MP4 boxes, the init segment sent once first."""
+
+              def __init__(self):
+                  self.q = queue.Queue(maxsize=96)
+                  self.init_done = False
+
+
+          class Fmp4:
+              """v19.12: the H.264 stream muxed into fragmented MP4 by ffmpeg, so the page can play it in a <video> element
+              with the platform decoder instead of hand-feeding WebCodecs. One ffmpeg process serves every viewer: its stdout
+              is split into the init segment (ftyp+moov) and moof+mdat fragments, and each fragment goes to every client."""
+
+              def __init__(self):
+                  self.lock = threading.Lock()
+                  self.proc = None
+                  self.init = b""
+                  self.init_done = False
+                  self.mime = ""
+                  self.mime_len = 0
+                  self.clients = set()
+                  self.err = ""
+                  self.frags = 0
+                  self.bytes = 0
+
+              def start(self):
+                  with self.lock:
+                      if self.proc and self.proc.poll() is None:
+                          return True
+                      ff = _ffmpeg_bin()
+                      if not ff:
+                          self.err = "ffmpeg not installed on the server"
+                          return False
+                      cmd = [ff, "-hide_banner", "-loglevel", "error", "-f", "h264", "-i", "pipe:0",
+                             "-c", "copy", "-f", "mp4",
+                             "-movflags", "+frag_keyframe+empty_moov+default_base_moof+omit_tfhd_offset",
+                             "-frag_duration", "200000", "-flush_packets", "1", "pipe:1"]
+                      self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                                   stderr=subprocess.PIPE, bufsize=0)
+                      self.init = b""
+                      self.init_done = False
+                      self.err = ""
+                      threading.Thread(target=self._out, daemon=True).start()
+                      threading.Thread(target=self._err, daemon=True).start()
+                      log("fmp4: ffmpeg remuxer started")
+                      return True
+
+              def feed(self, data):
+                  p = self.proc
+                  if not p or p.poll() is not None:
+                      return
+                  try:
+                      p.stdin.write(data)
+                  except Exception:
+                      pass
+
+              def _err(self):
+                  try:
+                      for line in self.proc.stderr:
+                          self.err = line.decode("utf-8", "replace").strip()[:160]
+                          log("fmp4 ffmpeg:", self.err)
+                  except Exception:
+                      pass
+
+              def _out(self):
+                  """Parse ffmpeg's MP4 output box by box: everything before the first moof is the init segment, then each
+                  moof+mdat pair is one fragment, pushed to every viewer the moment its mdat is complete."""
+                  buf = b""
+                  cur = []
+                  fd = self.proc.stdout.fileno()
+                  try:
+                      while True:
+                          d = os.read(fd, 65536)
+                          if not d:
+                              break
+                          buf += d
+                          while len(buf) >= 8:
+                              size = int.from_bytes(buf[0:4], "big")
+                              typ = buf[4:8]
+                              if size == 1:
+                                  if len(buf) < 16:
+                                      break
+                                  size = int.from_bytes(buf[8:16], "big")
+                              if size < 8:
+                                  buf = b""
+                                  break
+                              if len(buf) < size:
+                                  break
+                              box, buf = buf[:size], buf[size:]
+                              if not self.init_done:
+                                  if typ == b"moof":
+                                      self.init_done = True
+                                      cur = [box]
+                                  else:
+                                      self.init += box
+                                  continue
+                              if typ == b"moof":
+                                  if cur:
+                                      self._emit(b"".join(cur))
+                                  cur = [box]
+                              else:
+                                  cur.append(box)
+                                  if typ == b"mdat":
+                                      self._emit(b"".join(cur))
+                                      cur = []
+                  except Exception as e:
+                      log("fmp4 out:", e)
+
+              def _emit(self, frag):
+                  if not frag:
+                      return
+                  self.frags += 1
+                  self.bytes += len(frag)
+                  for c in list(self.clients):
+                      try:
+                          if not c.init_done and self.init:
+                              c.q.put_nowait(self.init)
+                              c.init_done = True
+                          c.q.put_nowait(frag)
+                      except Exception:
+                          pass
+
+              def codec_mime(self, wait=2.5):
+                  """The MSE codec string for this stream. Waits briefly for the init segment so the page gets the real one."""
+                  t0 = time.time()
+                  while time.time() - t0 < wait and not (self.init_done and self.init):
+                      time.sleep(0.05)
+                  if not self.init:
+                      return 'video/mp4; codecs="avc1.42E01E"'
+                  if self.mime and self.mime_len == len(self.init):
+                      return self.mime
+                  self.mime = _probe_avc_mime(self.init)
+                  self.mime_len = len(self.init)
+                  log("fmp4 codec:", self.mime)
+                  return self.mime
+
+              def add(self):
+                  c = Fmp4Client()
+                  with self.lock:
+                      self.clients.add(c)
+                      if self.init:
+                          try:
+                              c.q.put_nowait(self.init)
+                              c.init_done = True
+                          except Exception:
+                              pass
+                  return c
+
+              def remove(self, c):
+                  with self.lock:
+                      self.clients.discard(c)
+
+
+          fmp4 = Fmp4()
 
 
           def live_loop():
@@ -2393,6 +2593,35 @@ jobs:
                   if body:
                       self.wfile.write(body)
 
+              def serve_mp4(self):
+                  """v19.12: a plain fragmented-MP4 stream the page plays in a <video> element (platform decoder)."""
+                  if not self.authed(parse_qs(urlparse(self.path).query)):
+                      return self.send(401, b"unauthorized")
+                  if not fmp4.start():
+                      return self.send(503, ("stream unavailable: " + fmp4.err).encode())
+                  self.send_response(200)
+                  self.send_header("Content-Type", "video/mp4")
+                  self.send_header("Cache-Control", "no-store")
+                  self.send_header("Transfer-Encoding", "chunked")
+                  self.send_header("Connection", "close")
+                  self.end_headers()
+                  self.close_connection = True
+                  c = fmp4.add()
+                  log("fmp4 viewer connected, clients=%d" % len(fmp4.clients))
+                  try:
+                      while True:
+                          try:
+                              d = c.q.get(timeout=15)
+                          except queue.Empty:
+                              continue
+                          self.wfile.write(b"%x\r\n" % len(d) + d + b"\r\n")
+                          self.wfile.flush()
+                  except Exception:
+                      pass
+                  finally:
+                      fmp4.remove(c)
+                      log("fmp4 viewer left, clients=%d" % len(fmp4.clients))
+
               def do_GET(self):
                   u = urlparse(self.path)
                   qs = parse_qs(u.query)
@@ -2446,6 +2675,10 @@ jobs:
                           return self.send(200, open("/tmp/jsmpeg.min.js", "rb").read(), "application/javascript", {"Cache-Control": "max-age=86400"})
                       except Exception:
                           return self.send(404, b"jsmpeg missing")
+                  if u.path == "/stream.codec":
+                      return self.send(200, json.dumps({"mime": fmp4.codec_mime()}).encode())
+                  if u.path == "/stream.mp4":
+                      return self.serve_mp4()
                   if u.path == "/ws":
                       if self.headers.get("Upgrade", "").lower() != "websocket":
                           return self.send(400, b"websocket expected")
@@ -2594,7 +2827,7 @@ jobs:
           #kb button{flex:1;min-width:0;padding:10px 0;font-size:17px;border:0;border-radius:6px;background:#555;color:#fff}
           #kb button.fn{background:#357;font-size:13px}
           #tools pre{font-size:11px;white-space:pre-wrap;background:#111;color:#cfc;padding:6px;border-radius:6px;max-height:30vh;overflow:auto}
-          </style></head><body><div id=wrap><div id=scr><canvas id=cv width=360 height=640></canvas><canvas id=cv2 width=360 height=640 style="display:none"></canvas><img id=img alt="" draggable=false style="display:none">
+          </style></head><body><div id=wrap><div id=scr><canvas id=cv width=360 height=640></canvas><video id=vid muted playsinline autoplay style="display:none;width:100%;height:100%;object-fit:contain;background:#000"></video><canvas id=cv2 width=360 height=640 style="display:none"></canvas><img id=img alt="" draggable=false style="display:none">
           <div id=st>starting...</div><button id=mode>...</button></div>
           <div class="row q" id=qrow><button data-p=auto>Auto</button><button data-p=ultra>Ultra</button><button data-p=min>Min</button><button data-p=low>Low</button><button data-p=med>Medium</button><button data-p=high>High</button><button id=statbtn style="flex:.7">Stats</button><button id=toolsbtn style="flex:.8">Tools</button></div>
           <div class=row><button data-k=back>&#9664;</button><button data-k=home>&#9679;</button><button data-k=recents>&#9632;</button><button data-k=del>&#9003;</button><button data-k=power>&#9211;</button></div>
@@ -2634,6 +2867,7 @@ jobs:
             return false;
           }
           const cv2=document.getElementById('cv2');
+          const vid=document.getElementById('vid');
           const cv=document.getElementById('cv'),ctx=cv.getContext('2d'),img=document.getElementById('img'),st=document.getElementById('st'),modeBtn=document.getElementById('mode');
           let mode='h264'; // 'h264' | 'poll'
           let ws=null,dec=null,cfgKey='',nFrames=0,gotFrame=false,decErrors=0,wsFails=0,fpsCount=0,fpsVal=0,srcName='',lastInfo='',timer=null;
@@ -2642,13 +2876,28 @@ jobs:
           let lastSeq=0,ackedSeq=0,rxBytes=0,rxWin=0,kbps=0,skipToKey=false,dropped=0,srv={level:'',auto:true,qd:null,cap:null},showStats=true,needReset=false;
           // v19.11: the numbers that explain a black canvas instead of guessing - decode state, first frame, identical frames
           let tStart=0,tFirstMs=null,decErr='',sameRun=0,lastHash=0,lastLuma=null,h264NoStart=0;
+          // v19.12: outN = frames the decoder handed us, rafN = requestAnimationFrame ticks (proves whether rAF runs at all),
+          // lastChunk = flag + byte length of the newest chunk, and a timestamp of the last picture drawn.
+          let outN=0,rafN=0,lastChunk='',lastDraw=0,keyTimer=null,lastKeyAsk=0;
+          (function tick(){rafN++;requestAnimationFrame(tick);})();
           const PRESET_KEY='cp_preset';
           function status(){
             let t='';
             if(showStats){
-              if(mode==='h264'){
+              if(mode==='h264'&&vid&&vid.dataset.on==='1'){
+                let buf=0;try{const b=vid.buffered;if(b.length)buf=Math.max(0,b.end(b.length-1)-vid.currentTime);}catch(e){}
+                t='H.264 video | rs'+vid.readyState+' t'+(vid.currentTime||0).toFixed(1)+'s buf'+buf.toFixed(1)+'s q'+vAppQ.length+' | '+(vid.videoWidth||0)+'x'+(vid.videoHeight||0)+' | '+(vMime.replace('video/mp4; codecs=','')||'-');
+                if(tFirstMs!=null)t+=' | 1st '+tFirstMs+'ms';
+                if(decErr)t+=' err '+decErr;
+                if(!gotFrame&&vid.readyState<2)t+='\n'+(reconnInfo||'waiting for the video stream...');
+                if(srv.level)t+=' | '+(srv.auto?'auto:':'')+srv.level;
+                t+=' | data '+(totalBytes/1048576).toFixed(1)+' MB';
+              }else if(mode==='h264'){
                 t='H.264 '+fpsVal+' fps | '+kbps+' kbps | '+cv.width+'x'+cv.height;
-                t+=' | dec '+drawn+' '+((dec&&dec.state)||'none')+(tFirstMs!=null?' 1st '+tFirstMs+'ms':'');
+                t+=' | dec '+drawn+'/'+outN+' '+((dec&&dec.state)||'none')+(tFirstMs!=null?' 1st '+tFirstMs+'ms':'');
+                if(dec)t+=' q'+dec.decodeQueueSize;
+                if(lastChunk)t+=' ch '+lastChunk;
+                t+=' raf '+rafN;
                 if(lastLuma!=null)t+=' luma '+lastLuma;
                 if(sameRun>3)t+=' same x'+sameRun;
                 if(decErr)t+=' err '+decErr;
@@ -2697,7 +2946,9 @@ jobs:
           function openDecoder(codec){
             if(dec){try{dec.close();}catch(e){}}
             dec=new VideoDecoder({
-              output:f=>{ if(pending)pending.close(); pending=f; fpsCount++; if(!gotFrame){gotFrame=true;wsFails=0;decErrors=0;probeBackoff=8000;h264NoStart=0;reconnTries=0;reconnInfo='';tFirstMs=Math.round(performance.now()-tStart);} requestAnimationFrame(draw);},
+              // v19.12: draw the frame right here. requestAnimationFrame never fired in the app's WebView (dec stayed 0 and
+              // the canvas kept its markup size while frames were being decoded), so rAF is now only a tick counter.
+              output:f=>{ if(pending)pending.close(); pending=f; fpsCount++; if(!gotFrame){gotFrame=true;wsFails=0;decErrors=0;probeBackoff=8000;h264NoStart=0;reconnTries=0;reconnInfo='';tFirstMs=Math.round(performance.now()-tStart);} outN++; draw();},
               error:e=>{decErrors++;cfgKey='';decErr=String(e&&e.message||e).slice(0,60);console.log('decoder error',e);setInfo('decoder error: '+(e&&e.message||e));window.lastErr=String(e&&e.message||e);if(decErrors>=3&&!gotFrame)fallback('decoder errors');}
             });
             dec.configure({codec,optimizeForLatency:true});
@@ -2770,6 +3021,7 @@ jobs:
               }
               skipToKey=false;
             }
+            lastChunk=(isKey?'K':'D')+data.length;
             if(!dec||dec.state!=='configured')return;
             if(!isKey&&(!nFrames||skipToKey))return;
             // keep latency low: if the decoder is falling behind, skip everything until the next keyframe
@@ -2777,10 +3029,119 @@ jobs:
             try{
               dec.decode(new EncodedVideoChunk({type:isKey?'key':'delta',timestamp:(tsCounter++)*16667,data}));
               nFrames++;
-            }catch(e){console.log('decode throw',e);cfgKey='';}
+            }catch(e){decErr=('throw '+String(e&&e.message||e)).slice(0,60);console.log('decode throw',e);cfgKey='';}
           }
+          // v19.12: the primary path is a <video> element playing the server's fragmented MP4, so the platform decoder
+          // does the work (the same one the app uses). WebCodecs stays below as startH264WebCodecs for debugging only.
+          let vidTimer=null,ms=null,sb=null,vAbort=null,vMime='',vTried=0,vAppending=false;
+          let vInitParts=[],vInit=null,vInitDone=false,vInitSent=false,vFrag=[],vAppQ=[],vBoxBuf=new Uint8Array(0),vCur=null;
+          const VCODECS=['video/mp4; codecs="avc1.42E01E"','video/mp4; codecs="avc1.42E01F"','video/mp4; codecs="avc1.4D401F"','video/mp4; codecs="avc1.64001F"','video/mp4; codecs="avc1.640028"'];
+          function vcat(list){let n=0;for(const a of list)n+=a.length;const o=new Uint8Array(n);let k=0;for(const a of list){o.set(a,k);k+=a.length;}return o;}
           function startH264(){
-            tStart=performance.now();tFirstMs=null;decErr='';sameRun=0;lastHash=0;lastLuma=null;
+            mode='h264';
+            cv.style.display='none';cv2.style.display='none';img.style.display='none';vid.style.display='block';activeEl=vid;
+            tStart=performance.now();tFirstMs=null;decErr='';reconnTries=0;reconnInfo='';outN=0;lastChunk='';gotFrame=false;
+            setModeLabel();
+            if(vid.dataset.on==='1'){clearInterval(vidTimer);vidTimer=setInterval(vidTick,1000);return status();}
+            vid.dataset.on='1';
+            vid.onloadeddata=()=>{if(tFirstMs==null)tFirstMs=Math.round(performance.now()-tStart);};
+            vid.onerror=()=>{const e=vid.error;decErr='video error '+((e&&e.code)||'?')+((e&&e.message)?(' '+e.message):'');};
+            if(!('MediaSource' in window)){decErr='no MediaSource';return fallback('MediaSource not available in this WebView');}
+            fetch('/stream.codec?x='+Date.now()).then(r=>r.json()).then(j=>{vMime=(j&&j.mime)||VCODECS[0];openMSE();}).catch(()=>{vMime=VCODECS[0];openMSE();});
+            clearInterval(vidTimer);vidTimer=setInterval(vidTick,1000);
+            status();
+          }
+          function openMSE(){
+            try{ms=new MediaSource();}catch(e){decErr='ms '+e;return fallback('MediaSource failed');}
+            try{vid.src=URL.createObjectURL(ms);}catch(e){decErr='src '+e;return fallback('video src failed');}
+            ms.addEventListener('sourceopen',()=>{
+              if(!MediaSource.isTypeSupported(vMime))vMime=VCODECS[vTried]||VCODECS[0];
+              try{sb=ms.addSourceBuffer(vMime);}catch(e){decErr='sb '+e;return tryNextCodec();}
+              sb.mode='segments';
+              sb.addEventListener('updateend',()=>{vAppending=false;if(tFirstMs==null&&vid.currentTime>0)tFirstMs=Math.round(performance.now()-tStart);appendNext();});
+              sb.addEventListener('error',()=>{decErr='sourcebuffer error';tryNextCodec();});
+              vid.play().catch(()=>{});
+              fetchStream();
+            },{once:true});
+          }
+          function tryNextCodec(){
+            vTried++;
+            if(vTried>=VCODECS.length){decErr='no supported codec';return fallback('no supported H.264 codec');}
+            vMime=VCODECS[vTried];vBoxBuf=new Uint8Array(0);vAppQ=[];vInitParts=[];vInit=null;vInitDone=false;vInitSent=false;vFrag=[];
+            try{if(ms&&ms.readyState==='open'&&ms.sourceBuffers.length)ms.removeSourceBuffer(sb);}catch(e){}
+            try{sb=ms.addSourceBuffer(vMime);sb.mode='segments';
+              sb.addEventListener('updateend',()=>{vAppending=false;appendNext();});
+              sb.addEventListener('error',()=>tryNextCodec());}catch(e){return tryNextCodec();}
+            if(vAbort)try{vAbort.abort();}catch(e){}
+            fetchStream();
+          }
+          function fetchStream(){
+            const ac=new AbortController();vAbort=ac;
+            fetch('/stream.mp4?_='+Date.now(),{signal:ac.signal,cache:'no-store'}).then(r=>{
+              if(!r.ok||!r.body)throw new Error('http '+r.status);
+              const rd=r.body.getReader();
+              const step=()=>rd.read().then(({done,value})=>{
+                if(done){decErr=decErr||'stream ended';return;}
+                if(value&&value.length){vBoxBuf=vcat([vBoxBuf,value]);splitBoxes();}
+                step();
+              }).catch(e=>{if(!ac.signal.aborted)decErr='stream '+e;});
+              step();
+            }).catch(e=>{if(!ac.signal.aborted)decErr='stream '+e;});
+          }
+          function splitBoxes(){
+            while(vBoxBuf.length>=8){
+              let size=new DataView(vBoxBuf.buffer,vBoxBuf.byteOffset,8).getUint32(0);
+              const type=String.fromCharCode(vBoxBuf[4],vBoxBuf[5],vBoxBuf[6],vBoxBuf[7]);
+              if(size===1){if(vBoxBuf.length<16)return;size=new DataView(vBoxBuf.buffer,vBoxBuf.byteOffset,16).getUint32(8);}
+              if(size<8){vBoxBuf=new Uint8Array(0);return;}
+              if(vBoxBuf.length<size)return;
+              const box=vBoxBuf.slice(0,size);vBoxBuf=vBoxBuf.slice(size);
+              if(!vInitDone){
+                if(type==='moof'){vInitDone=true;vFrag=[box];}
+                else{vInitParts.push(box);vInit=vcat(vInitParts);}
+                continue;
+              }
+              if(type==='moof'){if(vFrag.length)enqueue(vcat(vFrag));vFrag=[box];}
+              else{vFrag.push(box);if(type==='mdat'){enqueue(vcat(vFrag));vFrag=[];}}
+            }
+          }
+          function enqueue(buf){
+            if(!vInitSent){if(vInit)vAppQ.push(vInit);vInitSent=true;}
+            if(vAppQ.length>60)vAppQ.shift();
+            vAppQ.push(buf);
+            appendNext();
+          }
+          function appendNext(){
+            if(!sb||vAppending||!vAppQ.length||sb.updating||ms.readyState!=='open')return;
+            const d=vAppQ.shift();vAppending=true;
+            try{sb.appendBuffer(d);}catch(e){
+              vAppending=false;
+              if(e&&e.name==='QuotaExceededError'){trimBuffer();vAppQ.unshift(d);}
+              else decErr='append '+e;
+            }
+          }
+          function trimBuffer(){
+            try{
+              const b=sb.buffered;if(!b.length)return;
+              const keep=Math.max(b.start(0),vid.currentTime-1.0);
+              if(keep>b.start(0))sb.remove(b.start(0),keep);
+            }catch(e){}
+          }
+          function vidTick(){
+            if(mode!=='h264')return;
+            try{
+              const b=vid.buffered;
+              if(b.length){
+                const end=b.end(b.length-1);
+                if(end-vid.currentTime>1.5)vid.currentTime=end-0.4;
+                if(b.start(0)<vid.currentTime-3&&sb&&!sb.updating)trimBuffer();
+              }
+            }catch(e){}
+            if(vid.readyState<2&&performance.now()-tStart>12000)return fallback('video stalled');
+            status();
+          }
+          function startH264WebCodecs(){
+            tStart=performance.now();tFirstMs=null;decErr='';sameRun=0;lastHash=0;lastLuma=null;outN=0;lastChunk='';lastDraw=0;
             ptrs.clear();mode='h264';cv.style.display='';cv2.style.display='none';img.style.display='none';activeEl=cv;gotFrame=false;nFrames=0;lastSeq=ackedSeq=0;skipToKey=false;blackSince=0;blackChecks=0;autoFell=false;drawn=0;wakeAsked=0;lastWake=0;status();
             if(!('VideoDecoder' in window)||!('WebSocket' in window)){return fallback('WebCodecs not available in this WebView');}
             const proto=location.protocol==='https:'?'wss:':'ws:';
@@ -2807,8 +3168,17 @@ jobs:
               setTimeout(()=>{if(my===ws&&mode==='h264')startH264();},gotFrame?800:1500);status();};
             ws.onerror=()=>{};
             clearInterval(timer);timer=setInterval(()=>{if(ws&&ws.readyState===1)ws.send(JSON.stringify({t:'ping',ts:Date.now()}));},4000);
+            // v19.12: chunks are going in but no frame is coming out - ask the server for a fresh keyframe once every 5 s.
+            clearInterval(keyTimer);keyTimer=setInterval(()=>{
+              if(mode!=='h264'||!dec||dec.state!=='configured'||!nFrames||outN>0)return;
+              const now=performance.now();
+              if(now-tStart<4000||now-lastKeyAsk<5000)return;
+              lastKeyAsk=now;
+              try{if(ws&&ws.readyState===1)ws.send(JSON.stringify({t:'key'}));}catch(e){}
+              setInfo('decoder took '+nFrames+' chunks and drew nothing, asked for a fresh keyframe');
+            },1000);
           }
-          function stopH264(){if(jsp){try{jsp.destroy();}catch(e){}jsp=null;}cv2.style.display='none';livePending=null;const w=ws;ws=null;if(w){try{w.close();}catch(e){}}if(dec){try{dec.close();}catch(e){}dec=null;}cfgKey='';clearInterval(timer);}
+          function stopH264(){clearInterval(vidTimer);try{if(vAbort)vAbort.abort();}catch(e){}vAbort=null;try{if(ms&&ms.readyState==='open')ms.endOfStream();}catch(e){}sb=null;ms=null;vAppQ=[];vBoxBuf=new Uint8Array(0);vInitParts=[];vInit=null;vInitDone=false;vInitSent=false;vFrag=[];vAppending=false;vTried=0;if(vid){try{vid.pause();vid.removeAttribute('src');vid.load();}catch(e){}vid.dataset.on='';vid.style.display='none';}if(jsp){try{jsp.destroy();}catch(e){}jsp=null;}cv2.style.display='none';livePending=null;const w=ws;ws=null;if(w){try{w.close();}catch(e){}}if(dec){try{dec.close();}catch(e){}dec=null;}cfgKey='';clearInterval(timer);}
           // v19.11: video only, no image fallback. Whatever went wrong, stay on H.264 and retry with a growing delay,
           // saying so on screen, instead of switching modes behind his back. The image paths below stay in the file for
           // debugging but nothing reaches them.
