@@ -2598,7 +2598,9 @@ jobs:
                   if not self.authed(parse_qs(urlparse(self.path).query)):
                       return self.send(401, b"unauthorized")
                   if not fmp4.start():
+                      log("fmp4 start failed:", fmp4.err)
                       return self.send(503, ("stream unavailable: " + fmp4.err).encode())
+                  log("fmp4 serving: init=%d bytes frags=%d clients=%d" % (len(fmp4.init), fmp4.frags, len(fmp4.clients)))
                   self.send_response(200)
                   self.send_header("Content-Type", "video/mp4")
                   self.send_header("Cache-Control", "no-store")
@@ -2675,6 +2677,8 @@ jobs:
                           return self.send(200, open("/tmp/jsmpeg.min.js", "rb").read(), "application/javascript", {"Cache-Control": "max-age=86400"})
                       except Exception:
                           return self.send(404, b"jsmpeg missing")
+                  if u.path in ("/stream.codec", "/stream.mp4"):
+                      log("http %s auth=%s ua=%s" % (u.path, self.authed(qs), self.headers.get("User-Agent", "")[:70]))
                   if u.path == "/stream.codec":
                       return self.send(200, json.dumps({"mime": fmp4.codec_mime()}).encode())
                   if u.path == "/stream.mp4":
@@ -2886,7 +2890,7 @@ jobs:
             if(showStats){
               if(mode==='h264'&&vid&&vid.dataset.on==='1'){
                 let buf=0;try{const b=vid.buffered;if(b.length)buf=Math.max(0,b.end(b.length-1)-vid.currentTime);}catch(e){}
-                t='H.264 video | rs'+vid.readyState+' t'+(vid.currentTime||0).toFixed(1)+'s buf'+buf.toFixed(1)+'s q'+vAppQ.length+' | '+(vid.videoWidth||0)+'x'+(vid.videoHeight||0)+' | '+(vMime.replace('video/mp4; codecs=','')||'-');
+                t='H.264 video | rs'+vid.readyState+' t'+(vid.currentTime||0).toFixed(1)+'s buf'+buf.toFixed(1)+'s q'+vAppQ.length+' | '+(vid.videoWidth||0)+'x'+(vid.videoHeight||0)+' | '+(vMime.replace('video/mp4; codecs=','')||'-')+' | stage '+vStage+' cpt '+vCpt;
                 if(tFirstMs!=null)t+=' | 1st '+tFirstMs+'ms';
                 if(decErr)t+=' err '+decErr;
                 if(!gotFrame&&vid.readyState<2)t+='\n'+(reconnInfo||'waiting for the video stream...');
@@ -2901,8 +2905,7 @@ jobs:
                 if(lastLuma!=null)t+=' luma '+lastLuma;
                 if(sameRun>3)t+=' same x'+sameRun;
                 if(decErr)t+=' err '+decErr;
-                if(!gotFrame)t+='\n'+(reconnInfo||'waiting for first picture...');
-                if(srv.level)t+=' | '+(srv.auto?'auto:':'')+srv.level;
+                if(!gotFrame)t+='\n'+(reconnInfo||'waiting for first picture...');                if(srv.level)t+=' | '+(srv.auto?'auto:':'')+srv.level;
                 if(srv.qd!=null)t+=' | lag +'+srv.qd+' ms';
                 if(dropped)t+=' | skipped '+dropped;
                 t+=' | data '+(totalBytes/1048576).toFixed(1)+' MB';
@@ -3035,6 +3038,9 @@ jobs:
           // does the work (the same one the app uses). WebCodecs stays below as startH264WebCodecs for debugging only.
           let vidTimer=null,ms=null,sb=null,vAbort=null,vMime='',vTried=0,vAppending=false;
           let vInitParts=[],vInit=null,vInitDone=false,vInitSent=false,vFrag=[],vAppQ=[],vBoxBuf=new Uint8Array(0),vCur=null;
+          // v19.13: say exactly how far the video path got, and give up on video instead of retrying forever with a black screen
+          let vStage='init',vCpt='-',vWatch=null,vProg=false;
+          const FB=/[?&]fb=1/.test(location.search);   // image fallback only when explicitly asked for
           const VCODECS=['video/mp4; codecs="avc1.42E01E"','video/mp4; codecs="avc1.42E01F"','video/mp4; codecs="avc1.4D401F"','video/mp4; codecs="avc1.64001F"','video/mp4; codecs="avc1.640028"'];
           function vcat(list){let n=0;for(const a of list)n+=a.length;const o=new Uint8Array(n);let k=0;for(const a of list){o.set(a,k);k+=a.length;}return o;}
           function startH264(){
@@ -3046,23 +3052,67 @@ jobs:
             vid.dataset.on='1';
             vid.onloadeddata=()=>{if(tFirstMs==null)tFirstMs=Math.round(performance.now()-tStart);};
             vid.onerror=()=>{const e=vid.error;decErr='video error '+((e&&e.code)||'?')+((e&&e.message)?(' '+e.message):'');};
-            if(!('MediaSource' in window)){decErr='no MediaSource';return fallback('MediaSource not available in this WebView');}
-            fetch('/stream.codec?x='+Date.now()).then(r=>r.json()).then(j=>{vMime=(j&&j.mime)||VCODECS[0];openMSE();}).catch(()=>{vMime=VCODECS[0];openMSE();});
+            vStage='init';vProg=false;clearTimeout(vWatch);
+            try{const t=document.createElement('video');vCpt=(t.canPlayType('video/mp4; codecs="avc1.42E01E"')||'none');}catch(e){vCpt='err';}
+            if(!('MediaSource' in window)){vStage='no-ms';imgFallback('this WebView has no MediaSource');}
+            else{
+              fetch('/stream.codec?x='+Date.now()).then(r=>r.json()).then(j=>{vMime=(j&&j.mime)||VCODECS[0];vStage='codec';openMSE();}).catch(()=>{vMime=VCODECS[0];vStage='codec';openMSE();});
+              vWatch=setTimeout(()=>{if(vStage==='init'||vStage==='codec'||vStage==='ms')progressive('MediaSource never opened');},3500);
+            }
             clearInterval(vidTimer);vidTimer=setInterval(vidTick,1000);
             status();
           }
           function openMSE(){
-            try{ms=new MediaSource();}catch(e){decErr='ms '+e;return fallback('MediaSource failed');}
-            try{vid.src=URL.createObjectURL(ms);}catch(e){decErr='src '+e;return fallback('video src failed');}
+            vStage='ms';
+            try{ms=new MediaSource();}catch(e){decErr='ms '+e;vStage='ms-fail';return progressive('MediaSource failed');}
+            try{vid.src=URL.createObjectURL(ms);}catch(e){decErr='src '+e;vStage='src-fail';return progressive('video src failed');}
             ms.addEventListener('sourceopen',()=>{
+              vStage='open';clearTimeout(vWatch);
               if(!MediaSource.isTypeSupported(vMime))vMime=VCODECS[vTried]||VCODECS[0];
               try{sb=ms.addSourceBuffer(vMime);}catch(e){decErr='sb '+e;return tryNextCodec();}
               sb.mode='segments';
-              sb.addEventListener('updateend',()=>{vAppending=false;if(tFirstMs==null&&vid.currentTime>0)tFirstMs=Math.round(performance.now()-tStart);appendNext();});
+              sb.addEventListener('updateend',()=>{vAppending=false;if(vStage!=='append')vStage='append';if(tFirstMs==null&&vid.currentTime>0){tFirstMs=Math.round(performance.now()-tStart);vStage='play';}appendNext();});
               sb.addEventListener('error',()=>{decErr='sourcebuffer error';tryNextCodec();});
               vid.play().catch(()=>{});
-              fetchStream();
+              vStage='fetch';fetchStream();
+              vWatch=setTimeout(()=>{if(vStage==='fetch'||vStage==='open')progressive('the server sent no video data');},8000);
             },{once:true});
+          }
+          // v19.13: second attempt without MediaSource - a plain <video> pointed at the same fragmented MP4.
+          function progressive(why){
+            if(vProg){imgFallback(why);return;}
+            vProg=true;vStage='src';clearTimeout(vWatch);
+            setInfo('video: '+why+', trying a plain <video> element');
+            try{stopStreamOnly();}catch(e){}
+            try{
+              vid.dataset.on='1';
+              vid.onloadeddata=()=>{if(tFirstMs==null)tFirstMs=Math.round(performance.now()-tStart);vStage='src-play';};
+              vid.onerror=()=>{const e=vid.error;decErr='video error '+((e&&e.code)||'?');};
+              vid.src='/stream.mp4?_='+Date.now();
+              vid.play().catch(()=>{});
+            }catch(e){decErr='src '+e;return imgFallback('plain <video> failed: '+e);}
+            status();
+            vWatch=setTimeout(()=>{
+              if(vid.readyState<2)imgFallback('no picture from the video element (readyState '+vid.readyState+', canPlayType '+vCpt+')');
+            },8000);
+          }
+          function stopStreamOnly(){
+            clearInterval(vidTimer);
+            try{if(vAbort)vAbort.abort();}catch(e){}
+            vAbort=null;sb=null;
+            try{if(ms&&ms.readyState==='open')ms.endOfStream();}catch(e){}
+            ms=null;vAppQ=[];vBoxBuf=new Uint8Array(0);vInitParts=[];vInit=null;vInitDone=false;vInitSent=false;vFrag=[];vAppending=false;vTried=0;
+          }
+          // v19.13: last resort - show the screen with the image path, which needs no video decoder at all.
+          function imgFallback(why){
+            clearTimeout(vWatch);clearInterval(vidTimer);
+            console.log('video path gave up:',why);
+            // v19.13: image modes are OFF unless the URL asks for them (?fb=1). Video or nothing.
+            if(!FB){setInfo('video unavailable: '+why);decErr=decErr||('no video: '+why);return status();}
+            setInfo('video unavailable: '+why+' - showing the image stream instead');
+            stopH264();
+            startLive('jpg');
+            setTimeout(()=>{if(mode==='live'&&!liveGot){setInfo('image stream also empty - switching to plain image frames');startPoll();}},9000);
           }
           function tryNextCodec(){
             vTried++;
