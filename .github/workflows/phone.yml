@@ -98,7 +98,10 @@ jobs:
           DEV_API=$(cat /tmp/device_sdk 2>/dev/null | tr -d '\r' || true)
           LIVE=$(cat /tmp/live.json 2>/dev/null | tr -d '\n' || true)
           [ -n "$LIVE" ] || LIVE='null'
-          printf '{"state":"%s","url":"%s","run_id":%s,"nonce":"%s","msg":"%s","api_req":"%s","api_dev":"%s","live":%s}\n' "$STATE" "$URL" "$RUN_ID" "$NONCE" "$MSG" "$REQ_API" "$DEV_API" "$LIVE" > status.json
+          # v19.10: which renderer we asked for, what the preflight found, and what the emulator actually picked
+          GPU=$(cat /tmp/gpu.json 2>/dev/null | tr -d '\n' || true)
+          [ -n "$GPU" ] || GPU='null'
+          printf '{"state":"%s","url":"%s","run_id":%s,"nonce":"%s","msg":"%s","api_req":"%s","api_dev":"%s","live":%s,"gpu":%s}\n' "$STATE" "$URL" "$RUN_ID" "$NONCE" "$MSG" "$REQ_API" "$DEV_API" "$LIVE" "$GPU" > status.json
           git add status.json
           if [ -f /tmp/shot.png ]; then cp /tmp/shot.png shot.png; git add shot.png; fi
           if [ -f /tmp/server.log ]; then tail -n 60 /tmp/server.log > server.log; git add server.log; fi
@@ -231,6 +234,7 @@ jobs:
                   self.size = (0, 0)
                   self.restarting = False
                   self.restarts = 0          # v19.9: how many times the video source was restarted (shown in live.json)
+                  self.key_watch = False     # v19.10: a keyframe watchdog is already running for a viewer that joined with no GOP
 
               def reset(self):
                   with self.lock:
@@ -326,6 +330,34 @@ jobs:
                   with self.lock:
                       self.clients.discard(c)
 
+              def want_key(self):
+                  """v19.10: a viewer joined while the hub holds no GOP, so it cannot paint anything until a keyframe arrives.
+                  The encoder only emits one when the picture changes, so on a static screen that never comes: wait 2.5 s and,
+                  if nothing arrived, restart the video source (a fresh encoder always emits a keyframe straight away)."""
+                  with self.lock:
+                      if self.key_watch:
+                          return
+                      self.key_watch = True
+                  threading.Thread(target=self._key_watch, daemon=True).start()
+
+              def _key_watch(self):
+                  try:
+                      t0 = time.time()
+                      while time.time() - t0 < 2.5:
+                          time.sleep(0.25)
+                          with self.lock:
+                              if self.gop:
+                                  return              # a keyframe turned up, the viewer has something to decode
+                      if self.restarting or not self.clients:
+                          return
+                      log("viewer joined with no cached keyframe, restarting the video source")
+                      restart_source("viewer joined with no cached keyframe")
+                  except Exception as e:
+                      log("key watch:", e)
+                  finally:
+                      with self.lock:
+                          self.key_watch = False
+
               def idle_for(self):
                   return time.time() - self.last_frame if self.last_frame else 1e9
 
@@ -372,7 +404,9 @@ jobs:
               cmd = [ADB, "shell",
                      "CLASSPATH=/data/local/tmp/scrcpy-server.jar", "app_process", "/", "com.genymobile.scrcpy.Server",
                      SCRCPY_VERSION, "log_level=info", "tunnel_forward=true", "audio=false", "control=true",
-                     "raw_stream=true", "cleanup=false", "stay_awake=false", "power_off_on_close=false",
+                     # v19.10: stay_awake=true - scrcpy keeps the guest display awake for as long as it mirrors, on top of
+                     # run.sh's stay_on_while_plugged_in, so a viewer can never join a screen that went dark.
+                     "raw_stream=true", "cleanup=false", "stay_awake=true", "power_off_on_close=false",
                      f"max_size={L['size']}", f"video_bit_rate={L['bps']}", f"max_fps={5 if cfg['saver'] else L['fps']}",
                      "video_codec=h264"]
               # v15.5: repeat-previous-frame-after keeps frames flowing when the screen is static (the emulator's surface
@@ -994,6 +1028,8 @@ jobs:
               with hub.lock:
                   gop = list(hub.gop)
                   hub.clients.add(c)
+              if not gop:                     # v19.10: nothing to paint until a keyframe arrives, so ask for one
+                  hub.want_key()
               wake_screen()  # v15.2: a fresh viewer should never stare at a slept (black) screen
               c.preload(gop)
               threading.Thread(target=c.sender, daemon=True).start()
@@ -1904,6 +1940,8 @@ jobs:
                   self.err = ""
                   self.boost = 0.0
                   self.enc = "none"
+                  self.force = False                          # v19.10: write a frame even when the screen has not changed (a viewer just joined)
+                  self.ff_tail = collections.deque(maxlen=6)  # v19.10: ffmpeg's last complaints, for the "no picture" diagnostic
 
               def emit_jpg(self, jpg):
                   self.last_jpg = jpg
@@ -1956,7 +1994,9 @@ jobs:
               def _err(self):
                   try:
                       for line in self.proc.stderr:
-                          log("ffmpeg:", line.decode("utf-8", "replace").strip()[:200])
+                          s = line.decode("utf-8", "replace").strip()[:200]
+                          live.ff_tail.append(s)          # v19.10: kept for the "viewer joined and no picture came out" log line
+                          log("ffmpeg:", s)
                   except Exception:
                       pass
 
@@ -2103,8 +2143,10 @@ jobs:
                       changed = crc != last_crc
                       if changed:
                           last_crc, last_change = crc, now
-                      # unchanged screen: send nothing, except a refresh every second so a new MPEG viewer can start
-                      if changed or (fmt == "mpeg" and now - last_write > 1.0):
+                      # v19.10: a viewer that joins while the screen is static must still get a picture. Before, only mpeg
+                      # refreshed, so a jpg viewer could sit on "waiting for first picture" for as long as nothing moved.
+                      if changed or live.force or now - last_write > 1.0:
+                          live.force = False
                           enc.write(data)
                           last_write = now
                   except (BrokenPipeError, OSError, ValueError) as e:
@@ -2164,6 +2206,37 @@ jobs:
                       log("live adapt:", e)
 
 
+          def live_prime():
+              """v19.10: one screencap straight to the viewers the moment a jpg client joins, so a static screen cannot leave
+              a new viewer on "waiting for first picture" until something moves."""
+              try:
+                  png = shot_png()
+                  if Image is None:
+                      return
+                  L = LIVE_LEVELS[live.level]
+                  im = Image.open(io.BytesIO(png)).convert("RGB")
+                  if im.width > L["w"]:
+                      im = im.resize((L["w"], max(2, round(im.height * L["w"] / im.width / 2) * 2)))
+                  buf = io.BytesIO()
+                  im.save(buf, "JPEG", quality=L["q"])
+                  live.emit_jpg(buf.getvalue())
+              except Exception as e:
+                  log("live prime:", e)
+
+
+          def live_stall_watch(c, base_frames, base_shots):
+              """v19.10 diagnostic: a jpg viewer is attached and no picture came out. Say why in server.log, once."""
+              time.sleep(3.5)
+              try:
+                  if not c.alive or live.frames > base_frames:
+                      return
+                  log("live: no picture 3.5 s after a jpg viewer joined - frames=%d shots+%d cap_ms=%d enc=%s err=%r ffmpeg=%r"
+                      % (live.frames, live.shots - base_shots, round(live.cap_ms), live.enc,
+                         live.err[:80], " | ".join(list(live.ff_tail))[:300]))
+              except Exception as e:
+                  log("live stall watch:", e)
+
+
           def run_live_ws(h, fmt):
               key = h.headers.get("Sec-WebSocket-Key", "")
               acc = base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
@@ -2193,8 +2266,12 @@ jobs:
               c.send_frame(0x1, json.dumps({"t": "hello", "fmt": fmt, "level": L["id"], "auto": live.auto, "fps": L["fps"],
                                             "ff": bool(_ffmpeg_bin())}).encode())
               live.clients.add(c)
-              if fmt == "jpg" and live.last_jpg:
-                  c.push_jpg(live.last_jpg)
+              live.force = True                     # v19.10: do not wait for the screen to change before the first frame
+              if fmt == "jpg":
+                  if live.last_jpg:
+                      c.push_jpg(live.last_jpg)
+                  threading.Thread(target=live_prime, daemon=True).start()
+                  threading.Thread(target=live_stall_watch, args=(c, live.frames, live.shots), daemon=True).start()
               wake_screen()
               threading.Thread(target=c.lsender, daemon=True).start()
               log("live client connected fmt=%s clients=%d" % (fmt, len(live.clients)))
@@ -3689,27 +3766,43 @@ jobs:
           # v19.8: swiftshader_indirect (deprecated in emulator 36.4.9) is the renderer that segfaults in restored
           # sessions; the crash log ends in a Chromium VkInstance teardown, the signature Google tracks in issue
           # 583903265, where ANGLE-based modes did not crash and Google recommends lavapipe on headless hosts.
-          EMU_GPU="${EMU_GPU:-lavapipe}"
+          GPU_REQ="${EMU_GPU:-lavapipe}"          # what we asked for
+          EMU_GPU="$GPU_REQ"                      # what we will ask the emulator for after the preflight
+          GPU_PREFLIGHT="ok"
+          GPU_ICD=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -1)
+          GPU_FALLBACK_USED="no"
           EMU_OPTS="-no-window -no-audio -no-boot-anim -no-snapshot -gpu $EMU_GPU -feature -Vulkan"
           EMU_OPTS_SAFE="-no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect"
           GPU_FALLBACK=1
-          if [ "$EMU_GPU" = "lavapipe" ] && ! ls /usr/share/vulkan/icd.d/lvp_icd*.json >/dev/null 2>&1; then
+          if [ "$EMU_GPU" = "lavapipe" ] && [ -z "$GPU_ICD" ]; then
             # swangle is ANGLE on the SwiftShader Vulkan driver the emulator ships itself, so it needs nothing installed
             echo "Mesa's lavapipe driver is not installed on this runner, using swangle instead"
             EMU_GPU=swangle
+            GPU_PREFLIGHT="no_lavapipe_icd"
             EMU_OPTS="-no-window -no-audio -no-boot-anim -no-snapshot -gpu $EMU_GPU -feature -Vulkan"
           fi
+          # v19.10: the verdict and the renderer the emulator really picked, in a file publish.sh copies into status.json
+          gpu_report() { # $1 = renderer line as read from the emulator log (may be empty)
+            printf '{"requested":"%s","mode":"%s","preflight":"%s","icd":"%s","renderer":"%s","boot_fallback":"%s"}\n' \
+              "$GPU_REQ" "$EMU_GPU" "$GPU_PREFLIGHT" "${GPU_ICD:-none}" "$1" "$GPU_FALLBACK_USED" > /tmp/gpu.json
+          }
+          gpu_report ""
           WORK=/mnt/phonesave
           sudo mkdir -p "$WORK" 2>/dev/null && sudo chown "$(id -u):$(id -g)" "$WORK" 2>/dev/null || { WORK=/tmp/phonesave; mkdir -p "$WORK"; }
           SAVE_ENABLED="${SAVE_PHONE:-yes}"
           fail() { echo "$1" > /tmp/fail_msg; echo "FATAL: $1"; bash /tmp/publish.sh failed "$1" || true; exit 1; }
 
           # v19.8: say which renderer the emulator actually picked, so the phone-status log proves the mode took effect
-          emu_renderer() { grep -m1 -E "vulkan_mode_selected|gles_mode_selected" /tmp/emulator2.log 2>/dev/null | sed 's/^/emulator renderer: /' || true; }
+          emu_renderer() {
+            local r
+            r=$(grep -m1 -E "vulkan_mode_selected|gles_mode_selected" /tmp/emulator2.log 2>/dev/null | sed 's/.*emuglConfig_init: //' || true)
+            [ -n "$r" ] && echo "emulator renderer: $r"
+            gpu_report "$r"
+          }
           # v19.8: if the new renderer cannot boot, go back to the one that always has - never leave the phone dead
           use_safe_gpu() {
             [ "$GPU_FALLBACK" = 1 ] || return 1
-            GPU_FALLBACK=0; EMU_OPTS="$EMU_OPTS_SAFE"
+            GPU_FALLBACK=0; GPU_FALLBACK_USED="yes"; EMU_OPTS="$EMU_OPTS_SAFE"; gpu_report "boot failed on $EMU_GPU"
             echo "the phone did not start on the new graphics mode, falling back to swiftshader_indirect"
             bash /tmp/publish.sh booting "The phone did not start on the new graphics mode, trying the old one..." || true
             return 0
@@ -4307,6 +4400,21 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
+      - name: Mesa software Vulkan (lavapipe)
+        # v19.10: the emulator's preferred headless renderer is lavapipe (ANGLE over Mesa's software Vulkan).
+        # The runner image does not always ship it, so try to install it here; if that fails, run.sh's preflight
+        # notices the missing ICD and runs on swangle instead, so a failed install can never stop the phone.
+        run: |
+          set +e
+          if ls /usr/share/vulkan/icd.d/lvp_icd*.json >/dev/null 2>&1; then
+            echo "lavapipe ICD already present"
+          else
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq mesa-vulkan-drivers || echo "mesa-vulkan-drivers install failed"
+          fi
+          ls /usr/share/vulkan/icd.d/ 2>/dev/null || echo "no vulkan icd dir"
+          if ls /usr/share/vulkan/icd.d/lvp_icd*.json >/dev/null 2>&1; then echo "LAVAPIPE=yes" >> "$GITHUB_ENV"; else echo "LAVAPIPE=no" >> "$GITHUB_ENV"; fi
+          exit 0
       - name: Install tunnel, Pillow and scrcpy-server
         run: |
           sudo apt-get update
