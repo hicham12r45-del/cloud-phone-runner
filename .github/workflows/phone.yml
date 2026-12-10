@@ -306,7 +306,7 @@ jobs:
                       if key and self.sps and self.pps:
                           data = self.sps + self.pps + data
                       if fmp4.clients or (fmp4.proc and fmp4.proc.poll() is None):
-                          fmp4.feed(data)          # v19.12: Annex-B in, fMP4 out for the <video> viewers
+                          fmp4.feed(data, key)     # v19.12: Annex-B in, fMP4 out for the <video> viewers (v19.15: keyframe-gated)
                       msg = (b"\x01" if key else b"\x00") + data
                       with self.lock:
                           self.last_msg = msg
@@ -339,14 +339,21 @@ jobs:
                       self.clients.discard(c)
 
               def want_key(self):
-                  """v19.10: a viewer joined while the hub holds no GOP, so it cannot paint anything until a keyframe arrives.
-                  The encoder only emits one when the picture changes, so on a static screen that never comes: wait 2.5 s and,
-                  if nothing arrived, restart the video source (a fresh encoder always emits a keyframe straight away)."""
+                  """v19.15: a viewer joined. If the hub holds no keyframe the remuxer cannot start (it is keyframe-gated),
+                  so restart the video source immediately instead of waiting 2.5 s first - the wait was pure added latency
+                  on the way to the first picture, and a fresh encoder emits a keyframe straight away."""
                   with self.lock:
-                      if self.key_watch:
+                      if self.key_watch or self.restarting:
                           return
+                      if self.gop and all(getattr(c, "have_key", True) for c in self.clients):
+                          return                  # every attached viewer already has something to decode
                       self.key_watch = True
-                  threading.Thread(target=self._key_watch, daemon=True).start()
+                  try:
+                      log("viewer joined with no cached keyframe, restarting the video source now")
+                      restart_source("viewer joined with no cached keyframe")
+                  finally:
+                      with self.lock:
+                          self.key_watch = False
 
               def _key_watch(self):
                   try:
@@ -2203,6 +2210,9 @@ jobs:
                   self.err = ""
                   self.frags = 0
                   self.bytes = 0
+                  self.started = False      # v19.15: has the first keyframe AU been handed to this ffmpeg yet?
+                  self.t_viewer = 0.0
+                  self.t_first = 0.0
 
               def start(self):
                   with self.lock:
@@ -2221,15 +2231,24 @@ jobs:
                       self.init = b""
                       self.init_done = False
                       self.err = ""
+                      self.started = False      # v19.15: each new remuxer starts at a keyframe, never mid-GOP
+                      self.t_first = 0.0
                       threading.Thread(target=self._out, daemon=True).start()
                       threading.Thread(target=self._err, daemon=True).start()
                       log("fmp4: ffmpeg remuxer started")
                       return True
 
-              def feed(self, data):
+              def feed(self, data, key=False):
                   p = self.proc
                   if not p or p.poll() is not None:
                       return
+                  # v19.15: ffmpeg must never begin mid-GOP - a remuxer fed a P-frame cannot decode it, which is where the
+                  # "non-existing PPS 0 referenced" / "no frame!" lines came from. Hold everything until the first keyframe AU.
+                  if not self.started:
+                      if not key:
+                          return
+                      self.started = True
+                      log("fmp4: first keyframe AU, feeding the remuxer from here")
                   try:
                       p.stdin.write(data)
                   except Exception:
@@ -2290,6 +2309,9 @@ jobs:
               def _emit(self, frag):
                   if not frag:
                       return
+                  if not self.t_first and self.t_viewer:
+                      self.t_first = time.time()
+                      log("fmp4: first fragment for the viewers %.1fs after the viewer connected" % (self.t_first - self.t_viewer))
                   self.frags += 1
                   self.bytes += len(frag)
                   for c in list(self.clients):
@@ -2608,10 +2630,11 @@ jobs:
                   self.send_header("Connection", "close")
                   self.end_headers()
                   self.close_connection = True
+                  fmp4.t_viewer = time.time()
                   c = fmp4.add()
                   log("fmp4 viewer connected, clients=%d" % len(fmp4.clients))
                   try:
-                      hub.want_key()   # v19.14: a fresh viewer needs a keyframe now, not whenever the encoder next makes one
+                      hub.want_key()   # v19.15: restart the source at once so a keyframe exists for this viewer
                   except Exception:
                       pass
                   try:
@@ -2906,7 +2929,8 @@ jobs:
                 if(dec)t+=' q'+dec.decodeQueueSize;
                 if(lastChunk)t+=' ch '+lastChunk;
                 t+=' raf '+rafN;
-                if(lastLuma!=null)t+=' luma '+lastLuma;                if(sameRun>3)t+=' same x'+sameRun;
+                if(lastLuma!=null)t+=' luma '+lastLuma;
+                if(sameRun>3)t+=' same x'+sameRun;
                 if(decErr)t+=' err '+decErr;
                 if(!gotFrame)t+='\n'+(reconnInfo||'waiting for first picture...');
                 if(srv.level)t+=' | '+(srv.auto?'auto:':'')+srv.level;
@@ -3106,8 +3130,11 @@ jobs:
               vid.play().catch(()=>{});
             }catch(e){decErr='src '+e;return imgFallback('plain <video> failed: '+e);}
             status();
+            // v19.15: only a stream that produced no data at all is a failure; slow data is not, and a recovered stream must
+            // not keep the old "no video" text in the status line.
             vWatch=setTimeout(()=>{
-              if(vid.readyState<2)imgFallback('no picture from the video element (readyState '+vid.readyState+', canPlayType '+vCpt+')');
+              let n=0;try{n=vid.buffered.length;}catch(e){}
+              if(vid.readyState<2&&n===0)imgFallback('no video data from the element (readyState '+vid.readyState+', canPlayType '+vCpt+')');
             },8000);
           }
           function stopStreamOnly(){
@@ -3201,6 +3228,7 @@ jobs:
                 if(b.start(0)<vid.currentTime-3&&sb&&!sb.updating)trimBuffer();
               }
             }catch(e){}
+            if(vid.readyState>=2){clearTimeout(vWatch);if(decErr.indexOf('no video')===0)decErr='';}   // v19.15: playback recovered, drop the stale text
             if(vid.readyState<2&&performance.now()-tStart>12000)return fallback('video stalled');
             status();
           }
