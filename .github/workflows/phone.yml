@@ -2611,6 +2611,10 @@ jobs:
                   c = fmp4.add()
                   log("fmp4 viewer connected, clients=%d" % len(fmp4.clients))
                   try:
+                      hub.want_key()   # v19.14: a fresh viewer needs a keyframe now, not whenever the encoder next makes one
+                  except Exception:
+                      pass
+                  try:
                       while True:
                           try:
                               d = c.q.get(timeout=15)
@@ -2902,10 +2906,10 @@ jobs:
                 if(dec)t+=' q'+dec.decodeQueueSize;
                 if(lastChunk)t+=' ch '+lastChunk;
                 t+=' raf '+rafN;
-                if(lastLuma!=null)t+=' luma '+lastLuma;
-                if(sameRun>3)t+=' same x'+sameRun;
+                if(lastLuma!=null)t+=' luma '+lastLuma;                if(sameRun>3)t+=' same x'+sameRun;
                 if(decErr)t+=' err '+decErr;
-                if(!gotFrame)t+='\n'+(reconnInfo||'waiting for first picture...');                if(srv.level)t+=' | '+(srv.auto?'auto:':'')+srv.level;
+                if(!gotFrame)t+='\n'+(reconnInfo||'waiting for first picture...');
+                if(srv.level)t+=' | '+(srv.auto?'auto:':'')+srv.level;
                 if(srv.qd!=null)t+=' | lag +'+srv.qd+' ms';
                 if(dropped)t+=' | skipped '+dropped;
                 t+=' | data '+(totalBytes/1048576).toFixed(1)+' MB';
@@ -3041,6 +3045,7 @@ jobs:
           // v19.13: say exactly how far the video path got, and give up on video instead of retrying forever with a black screen
           let vStage='init',vCpt='-',vWatch=null,vProg=false;
           const FB=/[?&]fb=1/.test(location.search);   // image fallback only when explicitly asked for
+          const MSE_MODE=/[?&]mse=1/.test(location.search);   // v19.14: MediaSource path kept for debugging only
           const VCODECS=['video/mp4; codecs="avc1.42E01E"','video/mp4; codecs="avc1.42E01F"','video/mp4; codecs="avc1.4D401F"','video/mp4; codecs="avc1.64001F"','video/mp4; codecs="avc1.640028"'];
           function vcat(list){let n=0;for(const a of list)n+=a.length;const o=new Uint8Array(n);let k=0;for(const a of list){o.set(a,k);k+=a.length;}return o;}
           function startH264(){
@@ -3054,10 +3059,16 @@ jobs:
             vid.onerror=()=>{const e=vid.error;decErr='video error '+((e&&e.code)||'?')+((e&&e.message)?(' '+e.message):'');};
             vStage='init';vProg=false;clearTimeout(vWatch);
             try{const t=document.createElement('video');vCpt=(t.canPlayType('video/mp4; codecs="avc1.42E01E"')||'none');}catch(e){vCpt='err';}
-            if(!('MediaSource' in window)){vStage='no-ms';imgFallback('this WebView has no MediaSource');}
-            else{
-              fetch('/stream.codec?x='+Date.now()).then(r=>r.json()).then(j=>{vMime=(j&&j.mime)||VCODECS[0];vStage='codec';openMSE();}).catch(()=>{vMime=VCODECS[0];vStage='codec';openMSE();});
-              vWatch=setTimeout(()=>{if(vStage==='init'||vStage==='codec'||vStage==='ms')progressive('MediaSource never opened');},3500);
+            // v19.14: the plain <video> element pointed at /stream.mp4 is the primary path - one request, no MSE, no codec probe.
+            // It is the path that actually painted the emulator screen on the runner. MSE only runs with ?mse=1.
+            if(MSE_MODE){
+              if(!('MediaSource' in window)){vStage='no-ms';imgFallback('no MediaSource');}
+              else{
+                fetch('/stream.codec?x='+Date.now()).then(r=>r.json()).then(j=>{vMime=(j&&j.mime)||VCODECS[0];vStage='codec';openMSE();}).catch(()=>{vMime=VCODECS[0];vStage='codec';openMSE();});
+                vWatch=setTimeout(()=>{if(vStage==='init'||vStage==='codec'||vStage==='ms')progressive('MediaSource never opened');},10000);
+              }
+            }else{
+              startVideoSrc('primary');
             }
             clearInterval(vidTimer);vidTimer=setInterval(vidTick,1000);
             status();
@@ -3081,9 +3092,12 @@ jobs:
           // v19.13: second attempt without MediaSource - a plain <video> pointed at the same fragmented MP4.
           function progressive(why){
             if(vProg){imgFallback(why);return;}
-            vProg=true;vStage='src';clearTimeout(vWatch);
             setInfo('video: '+why+', trying a plain <video> element');
             try{stopStreamOnly();}catch(e){}
+            startVideoSrc(why);
+          }
+          function startVideoSrc(why){
+            vProg=true;vStage='src';clearTimeout(vWatch);
             try{
               vid.dataset.on='1';
               vid.onloadeddata=()=>{if(tFirstMs==null)tFirstMs=Math.round(performance.now()-tStart);vStage='src-play';};
