@@ -235,6 +235,9 @@ jobs:
                   self.restarting = False
                   self.restarts = 0          # v19.9: how many times the video source was restarted (shown in live.json)
                   self.key_watch = False     # v19.10: a keyframe watchdog is already running for a viewer that joined with no GOP
+                  self.last_msg = None       # v19.11: the newest access unit, repeated when the encoder goes quiet
+                  self.repeats = 0           # v19.11: how many times we re-sent the last frame to keep a viewer's decoder fed
+                  self.last_key_try = 0.0    # v19.11: last time we asked for a keyframe because an attached viewer had none
 
               def reset(self):
                   with self.lock:
@@ -303,6 +306,7 @@ jobs:
                           data = self.sps + self.pps + data
                       msg = (b"\x01" if key else b"\x00") + data
                       with self.lock:
+                          self.last_msg = msg
                           self.frames += 1
                           self.bytes += len(data)
                           self.last_frame = time.time()
@@ -346,8 +350,9 @@ jobs:
                       while time.time() - t0 < 2.5:
                           time.sleep(0.25)
                           with self.lock:
-                              if self.gop:
-                                  return              # a keyframe turned up, the viewer has something to decode
+                              # v19.11: a cached GOP is only enough if the attached viewers actually took it
+                              if self.gop and all(getattr(c, "have_key", True) for c in self.clients):
+                                  return              # a keyframe turned up, every viewer has something to decode
                       if self.restarting or not self.clients:
                           return
                       log("viewer joined with no cached keyframe, restarting the video source")
@@ -618,6 +623,37 @@ jobs:
                       log("device is booted, retrying H.264 sources")
                       continue
                   time.sleep(0.2 if hub.restarting else 1)
+
+
+          def hub_keepalive():
+              """v19.11: two jobs, both about a viewer that has nothing to show.
+
+              1. Repeat the last access unit while the encoder is quiet. scrcpy asks its encoder for
+                 repeat-previous-frame-after=200 ms, but the emulator's encoder ignores it: on a static screen the frame count
+                 froze for minutes in run #58 (dframes 0, 0 kbps). A browser that sees no bytes for a few seconds decides the
+                 stream is dead and shows black, so the repeat is what keeps a static picture alive on screen.
+              2. An attached viewer that still has no keyframe while frames are flowing gets one forced, because nothing can
+                 paint before an SPS/PPS + IDR."""
+              while True:
+                  time.sleep(0.5)
+                  try:
+                      with hub.lock:
+                          clients = list(hub.clients)
+                          last = hub.last_msg
+                          idle = time.time() - hub.last_frame if hub.last_frame else 1e9
+                      if not clients:
+                          continue
+                      if idle > 1.0 and last:
+                          for c in clients:
+                              c.offer(last, False)      # offer() drops it for a client that has no key yet
+                          hub.repeats += 1
+                      nokey = [c for c in clients if not getattr(c, "have_key", True)]
+                      if nokey and idle < 3.0 and time.time() - hub.last_key_try > 10:
+                          hub.last_key_try = time.time()
+                          log("attached viewer has no keyframe while frames are flowing, asking for one")
+                          hub.want_key()
+                  except Exception as e:
+                      log("hub keepalive:", e)
 
 
           def set_level(idx, why=""):
@@ -2519,6 +2555,7 @@ jobs:
               threading.Thread(target=black_loop, daemon=True).start()
               threading.Thread(target=stats_loop, daemon=True).start()
               threading.Thread(target=live_loop, daemon=True).start()
+              threading.Thread(target=hub_keepalive, daemon=True).start()
               threading.Thread(target=live_adapt_loop, daemon=True).start()
               touch_active()
               Server(("0.0.0.0", PORT), H).serve_forever()
@@ -2603,12 +2640,19 @@ jobs:
           let liveFmt='jpg',liveGot=false,livePending=null,liveBusy=false,jsp=null,liveInfo={},liveFails=0,rtt=null,liveErr='';
           let pending=null,tsCounter=0,activeEl=cv,totalBytes=0;
           let lastSeq=0,ackedSeq=0,rxBytes=0,rxWin=0,kbps=0,skipToKey=false,dropped=0,srv={level:'',auto:true,qd:null,cap:null},showStats=true,needReset=false;
+          // v19.11: the numbers that explain a black canvas instead of guessing - decode state, first frame, identical frames
+          let tStart=0,tFirstMs=null,decErr='',sameRun=0,lastHash=0,lastLuma=null,h264NoStart=0;
           const PRESET_KEY='cp_preset';
           function status(){
             let t='';
             if(showStats){
               if(mode==='h264'){
                 t='H.264 '+fpsVal+' fps | '+kbps+' kbps | '+cv.width+'x'+cv.height;
+                t+=' | dec '+drawn+' '+((dec&&dec.state)||'none')+(tFirstMs!=null?' 1st '+tFirstMs+'ms':'');
+                if(lastLuma!=null)t+=' luma '+lastLuma;
+                if(sameRun>3)t+=' same x'+sameRun;
+                if(decErr)t+=' err '+decErr;
+                if(!gotFrame)t+='\n'+(reconnInfo||'waiting for first picture...');
                 if(srv.level)t+=' | '+(srv.auto?'auto:':'')+srv.level;
                 if(srv.qd!=null)t+=' | lag +'+srv.qd+' ms';
                 if(dropped)t+=' | skipped '+dropped;
@@ -2653,8 +2697,8 @@ jobs:
           function openDecoder(codec){
             if(dec){try{dec.close();}catch(e){}}
             dec=new VideoDecoder({
-              output:f=>{ if(pending)pending.close(); pending=f; fpsCount++; if(!gotFrame){gotFrame=true;wsFails=0;decErrors=0;probeBackoff=8000;} requestAnimationFrame(draw);},
-              error:e=>{decErrors++;cfgKey='';console.log('decoder error',e);setInfo('decoder error: '+(e&&e.message||e));window.lastErr=String(e&&e.message||e);if(decErrors>=3)fallback('decoder errors');}
+              output:f=>{ if(pending)pending.close(); pending=f; fpsCount++; if(!gotFrame){gotFrame=true;wsFails=0;decErrors=0;probeBackoff=8000;h264NoStart=0;reconnTries=0;reconnInfo='';tFirstMs=Math.round(performance.now()-tStart);} requestAnimationFrame(draw);},
+              error:e=>{decErrors++;cfgKey='';decErr=String(e&&e.message||e).slice(0,60);console.log('decoder error',e);setInfo('decoder error: '+(e&&e.message||e));window.lastErr=String(e&&e.message||e);if(decErrors>=3&&!gotFrame)fallback('decoder errors');}
             });
             dec.configure({codec,optimizeForLatency:true});
             cfgKey=codec;
@@ -2682,7 +2726,8 @@ jobs:
             if(autoFell||mode!=='h264')return;
             if(++drawn%10)return;
             try{
-              if(lumaOf(f)<2){if(blackSince){blackChecks++;}else{blackSince=performance.now();blackChecks=1;}}
+              const lv=lumaOf(f);lastLuma=Math.round(lv*10)/10;
+              if(lv<2){if(blackSince){blackChecks++;}else{blackSince=performance.now();blackChecks=1;}}
               else{blackSince=0;blackChecks=0;wakeAsked=0;}
               const t=blackSince?performance.now()-blackSince:0;
               if(t>6000&&blackChecks>=3&&wakeAsked<3&&performance.now()-lastWake>5000){
@@ -2690,7 +2735,10 @@ jobs:
                 setInfo(wakeAsked<3?'picture is black, waking the phone...':'picture is black, trying another video source...');
               }
               if(t>28000&&blackChecks>=6){
-                autoFell=true;stopH264();startPoll();setInfo('H.264 picture stayed black, switched to images');
+                // v19.11: no silent drop into images. Ask for a fresh source once and stay on H.264; the status line keeps
+                // showing the decode numbers so a black picture is explained rather than worked around.
+                autoFell=true;api('api/wake',{reason:'black-28s'});
+                setInfo('picture is still black after 28 s, asked for a fresh source, staying on H.264');
               }
             }catch(e){}
           }
@@ -2709,6 +2757,9 @@ jobs:
           function onVideo(buf){
             const u8=new Uint8Array(buf);const isKey=u8[0]===1;
             lastSeq=((u8[1]<<24)|(u8[2]<<16)|(u8[3]<<8)|u8[4])>>>0;rxBytes+=u8.length;totalBytes+=u8.length;
+            // v19.11: cheap fingerprint of the payload, so the status line can say "the server keeps sending the same frame"
+            let h=u8.length;for(let i=5;i<u8.length;i+=97)h=(h*31+u8[i])>>>0;
+            if(h===lastHash)sameRun++;else{sameRun=0;lastHash=h;}
             const data=u8.subarray(5);
             if(isKey){
               const n=nalTypes(data);
@@ -2729,12 +2780,14 @@ jobs:
             }catch(e){console.log('decode throw',e);cfgKey='';}
           }
           function startH264(){
+            tStart=performance.now();tFirstMs=null;decErr='';sameRun=0;lastHash=0;lastLuma=null;
             ptrs.clear();mode='h264';cv.style.display='';cv2.style.display='none';img.style.display='none';activeEl=cv;gotFrame=false;nFrames=0;lastSeq=ackedSeq=0;skipToKey=false;blackSince=0;blackChecks=0;autoFell=false;drawn=0;wakeAsked=0;lastWake=0;status();
             if(!('VideoDecoder' in window)||!('WebSocket' in window)){return fallback('WebCodecs not available in this WebView');}
             const proto=location.protocol==='https:'?'wss:':'ws:';
             ws=new WebSocket(proto+'//'+location.host+'/ws?'+q);ws.binaryType='arraybuffer';
             const my=ws;
-            const watchdog=setTimeout(()=>{if(my===ws&&!gotFrame){try{my.close();}catch(e){}fallback('no video within 10s');}},10000);
+            // v19.11: a stall is not a reason to drop to images. Only a stream that never starts at all is (3 tries).
+            const watchdog=setTimeout(()=>{if(my===ws&&!gotFrame){try{my.close();}catch(e){}if(++h264NoStart>=3)fallback('H.264 never started');}},10000);
             ws.onmessage=ev=>{
               if(typeof ev.data==='string'){
                 const m=JSON.parse(ev.data);
@@ -2756,8 +2809,20 @@ jobs:
             clearInterval(timer);timer=setInterval(()=>{if(ws&&ws.readyState===1)ws.send(JSON.stringify({t:'ping',ts:Date.now()}));},4000);
           }
           function stopH264(){if(jsp){try{jsp.destroy();}catch(e){}jsp=null;}cv2.style.display='none';livePending=null;const w=ws;ws=null;if(w){try{w.close();}catch(e){}}if(dec){try{dec.close();}catch(e){}dec=null;}cfgKey='';clearInterval(timer);}
+          // v19.11: video only, no image fallback. Whatever went wrong, stay on H.264 and retry with a growing delay,
+          // saying so on screen, instead of switching modes behind his back. The image paths below stay in the file for
+          // debugging but nothing reaches them.
+          let reconnTries=0,reconnTmo=null,reconnInfo='';
           function fallback(why){
-            console.log('fallback:',why);stopH264();setInfo(why);startPoll();userPicked=false;scheduleProbe();
+            console.log('h264 retry:',why);
+            stopH264();
+            if(mode!=='h264'){mode='h264';cv.style.display='';cv2.style.display='none';img.style.display='none';activeEl=cv;setModeLabel();}
+            reconnTries++;
+            const wait=Math.min(15000,Math.round(1000*Math.pow(1.6,Math.min(reconnTries,7))));
+            reconnInfo='reconnecting'+(why?' ('+why+')':'')+' - attempt '+reconnTries+' in '+Math.round(wait/1000)+'s';
+            status();
+            clearTimeout(reconnTmo);
+            reconnTmo=setTimeout(()=>{if(mode==='h264')startH264();},wait);
           }
           // v19.9: while the picture runs on images, quietly watch for the server's H.264 source to come back and
           // switch to it on its own. The probe is a throwaway socket that is never shown, so nothing flickers; the
@@ -2832,9 +2897,13 @@ jobs:
           }
           function startPoll(){ptrs.clear();mode='poll';cv.style.display='none';cv2.style.display='none';img.style.display='block';activeEl=img;pollRun++;pollLoop(pollRun);setModeLabel();status();}
           function stopPoll(){pollRun++;}
-          const MODES=[['h264','H.264 video'],['live','Live JPEG'],['mpeg','Live MPEG'],['poll','Images']];
+          // v19.11: video only. The image paths (Live JPEG / Live MPEG / Images) are no longer offered; they survive as a
+          // silent last resort for a browser that cannot decode H.264 at all, and the probe brings H.264 back by itself.
+          const MODES=[['h264','H.264 video']];
           function curModeKey(){return mode==='live'?(liveFmt==='mpeg'?'mpeg':'live'):mode==='h264'?'h264':'poll';}
-          function setModeLabel(){const k=curModeKey();const i=MODES.findIndex(m=>m[0]===k);modeBtn.textContent=MODES[i][1]+' \u25BE';}
+          function setModeLabel(){
+            if(MODES.length<2){modeBtn.style.display='none';return;}   // v19.11: one mode, nothing to pick
+            const k=curModeKey();const i=MODES.findIndex(m=>m[0]===k);modeBtn.textContent=MODES[i<0?0:i][1]+' \u25BE';}
           function startMode(k){
             stopH264();stopPoll();wsFails=0;decErrors=0;liveFails=0;
             try{localStorage.setItem('cp_mode',k);}catch(e){}
@@ -3028,8 +3097,8 @@ jobs:
           const forced=forcedMode;
           login().then(ok=>{if(!ok){st.textContent='Wrong password. Open the link from the app again.';return;}
             // v19.9: H.264 is the default when the browser can decode it; images are a fallback, not the starting point
-            let pm=('VideoDecoder' in window)?'h264':'live';try{pm=localStorage.getItem('cp_mode')||pm;}catch(e){}
-            if(!MODES.some(m=>m[0]===pm))pm=('VideoDecoder' in window)?'h264':'live';
+            let pm='h264';try{pm=localStorage.getItem('cp_mode')||pm;}catch(e){}
+            if(!MODES.some(m=>m[0]===pm))pm='h264';
             if(forced&&MODES.some(m=>m[0]===forced))pm=forced;
             startMode(pm);setTimeout(()=>autoSpeed(false),4000);});
           </script></body></html>
