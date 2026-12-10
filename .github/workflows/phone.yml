@@ -159,14 +159,18 @@ jobs:
           # size = long side in px, bps = encoder bit rate, fps = max fps, gop = keyframe interval in seconds,
           # cbr = constant bit rate mode (keeps a strict cap on weak links)
           LEVELS = [
-              {"id": "ultra", "name": "Ultra-low", "size": 360, "bps": 100_000, "fps": 10, "gop": 3, "cbr": False, "mw": 240, "jq": 28},
-              {"id": "min",  "name": "Min",    "size": 480,  "bps": 200_000,   "fps": 10, "gop": 2, "cbr": False,  "mw": 320, "jq": 35},
-              {"id": "low",  "name": "Low",    "size": 640,  "bps": 400_000,   "fps": 15, "gop": 2, "cbr": False,  "mw": 400, "jq": 45},
-              {"id": "med",  "name": "Medium", "size": 800,  "bps": 900_000,   "fps": 20, "gop": 1, "cbr": False, "mw": 540, "jq": 55},
-              {"id": "high", "name": "High",   "size": 1024, "bps": 2_500_000, "fps": 30, "gop": 1, "cbr": False, "mw": 720, "jq": 65},
+              {"id": "ultra", "name": "Ultra-low", "size": 360, "bps": 120_000,   "fps": 10, "gop": 3, "cbr": False, "mw": 240, "jq": 28},
+              {"id": "min",  "name": "Min",    "size": 480,  "bps": 350_000,   "fps": 15, "gop": 2, "cbr": False,  "mw": 320, "jq": 35},
+              {"id": "low",  "name": "Low",    "size": 720,  "bps": 800_000,   "fps": 20, "gop": 1, "cbr": False,  "mw": 400, "jq": 45},
+              {"id": "med",  "name": "Medium", "size": 800,  "bps": 1_200_000, "fps": 20, "gop": 1, "cbr": False, "mw": 540, "jq": 55},
+              {"id": "high", "name": "High",   "size": 1024, "bps": 2_500_000, "fps": 24, "gop": 1, "cbr": False, "mw": 720, "jq": 65},
           ]
-          DEFAULT_LEVEL = int(os.environ.get("START_LEVEL", "2"))  # index 2 = low (ultra and min sit below it)
+          # v19.9: a 360x800 picture at 20 fps and about 1.2 Mbps is the sweet spot on a 4-core runner; "low" is the
+          # same shape a step down (324x720, 800 kbps) for weak links, and ultra stays as the emergency floor.
+          DEFAULT_LEVEL = int(os.environ.get("START_LEVEL", "3"))  # index 3 = med (800 px, 20 fps, 1.2 Mbps, 1 s keyframes)
           cfg = {"level": DEFAULT_LEVEL, "auto": True, "variant": 0, "saver": False, "sr_next": False}
+          # v19.9: the last measured video numbers, so /ws stats messages and live.json can be read without arithmetic
+          STATS = {}
           cfg_lock = threading.Lock()
 
 
@@ -226,6 +230,7 @@ jobs:
                   self.err = "starting"
                   self.size = (0, 0)
                   self.restarting = False
+                  self.restarts = 0          # v19.9: how many times the video source was restarted (shown in live.json)
 
               def reset(self):
                   with self.lock:
@@ -453,7 +458,7 @@ jobs:
 
 
           # ---------------------------------------------------------------- screenrecord source
-          def run_screenrecord_stream():
+          def _screenrecord_once():
               refresh_size()
               w, h = dev["pw"] or 1080, dev["ph"] or 1920
               L = cur()
@@ -462,7 +467,7 @@ jobs:
                   s = 1
               sw, sh = max(16, round(w * s / 8) * 8), max(16, round(h * s / 8) * 8)
               cmd = [ADB, "exec-out", "screenrecord", "--output-format=h264", f"--size={sw}x{sh}",
-                     f"--bit-rate={L['bps']}", "--time-limit=170", "-"]
+                     f"--bit-rate={L['bps']}", "--time-limit=180", "-"]
               log("screenrecord cmd:", " ".join(cmd[1:]))
               proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
               sources["proc"] = proc
@@ -487,6 +492,20 @@ jobs:
               return got[0]
 
 
+          def run_screenrecord_stream():
+              """v19.9: screenrecord caps one clip at 180 s. Restart it back to back so the last-resort source does not
+              drop the picture for a couple of seconds every three minutes; a clip that produced nothing is the failure."""
+              total = 0
+              while not hub.restarting:
+                  got = _screenrecord_once()
+                  total += got
+                  if got > 2000:
+                      total = max(total, 2001)
+                      continue
+                  break
+              return total
+
+
           def source_loop():
               prefs = ["scrcpy", "screenrecord"] if SOURCE_PREF == "auto" else [SOURCE_PREF]
               # v15.3: when every scrcpy encoder variant streamed black, screenrecord becomes the preferred source
@@ -496,9 +515,15 @@ jobs:
                   hub.err = "video disabled"
                   return
               bad = {}
+              last_fail = {}
+              sr = {"delay": 2}          # v19.9: backoff between whole-source retries, reset as soon as a source works
               while True:
                   did = False
                   for name in prefs:
+                      # v19.9: three failures do not ban a source for the rest of the session - after a quiet minute it
+                      # gets another chance, so one transient encoder hiccup cannot park the phone on the picture fallback.
+                      if bad.get(name, 0) >= 3 and time.time() - last_fail.get(name, 0) > 60:
+                          bad[name] = 0
                       if bad.get(name, 0) >= 3:
                           continue
                       try:
@@ -516,9 +541,11 @@ jobs:
                               ok = run_screenrecord_stream() > 2000
                           if ok:
                               bad[name] = 0
+                              sr["delay"] = 2
                               did = True
                               break
                           bad[name] = bad.get(name, 0) + 1
+                          last_fail[name] = time.time()
                           if name == "scrcpy" and cfg["variant"] == 0:
                               cfg["variant"] = 1           # retry with the plain v7 codec options
                           elif name == "scrcpy" and cfg["variant"] == 1:
@@ -526,27 +553,35 @@ jobs:
                           log(name, "ended quickly, failures:", bad[name])
                       except Exception as e:
                           bad[name] = bad.get(name, 0) + 1
+                          last_fail[name] = time.time()
                           hub.err = "%s: %s" % (name, str(e)[:150])
                           log(name, "failed:", e)
                   if not did and all(bad.get(n, 0) >= 3 for n in prefs):
-                      hub.err = "H.264 sources failed, use polling mode"
+                      hub.err = "H.264 sources failed, retrying"
                       hub.source = "none"
-                      log("all H.264 sources failed, polling fallback stays available; will retry when the device returns")
-                      # v19.7: an emulator crash takes the device away and the run.sh watchdog brings it back.
-                      # Do not give up for good: wait for the device and a completed boot, then try again.
+                      # v19.9: never sit here while the device answers. Wait for a booted device, clear the stale adb
+                      # forward, then try again; the wait grows from 2 s to 30 s so a broken encoder cannot spin.
+                      d = sr["delay"]
+                      sr["delay"] = min(sr["delay"] * 2, 30)
+                      log("all H.264 sources failed, retrying in %ds (the picture fallback stays available)" % d)
                       while True:
-                          time.sleep(15)
+                          time.sleep(d)
                           try:
                               out = adb("shell", "getprop", "sys.boot_completed", timeout=10).strip()
                           except Exception:
                               continue
                           if out == "1":
-                              log("device is back and booted, retrying H.264 sources")
-                              bad = {}
-                              hub.err = ""
-                              hub.source = ""
-                              time.sleep(5)
                               break
+                      try:
+                          adb("forward", "--remove", "tcp:%d" % SCRCPY_PORT, timeout=5)
+                      except Exception:
+                          pass
+                      if not os.path.exists(SCRCPY_JAR):
+                          sources["pushed"] = False
+                      bad = {}
+                      hub.err = ""
+                      hub.source = ""
+                      log("device is booted, retrying H.264 sources")
                       continue
                   time.sleep(0.2 if hub.restarting else 1)
 
@@ -560,6 +595,7 @@ jobs:
                   old = cfg["level"]
                   cfg["level"] = idx
               log("quality %s -> %s (%s)" % (LEVELS[old]["id"], LEVELS[idx]["id"], why))
+              hub.restarts += 1
               poll_apply()
               hub.restarting = True
               hub.reset()
@@ -571,6 +607,7 @@ jobs:
           def restart_source(why=""):
               """Restart the video source without changing the quality level."""
               log("restart video source (%s)" % why)
+              hub.restarts += 1
               hub.restarting = True
               hub.reset()
               broadcast({"t": "restart", "level": cur()["id"]})
@@ -1029,7 +1066,9 @@ jobs:
               L = cur()
               qd = adapt["qd"]
               return {"level": L["id"], "auto": cfg["auto"], "cap": {"size": L["size"], "kbps": L["bps"] // 1000, "fps": L["fps"]},
-                      "qd": None if qd is None else round(qd * 1000), "sent_kbps": round(adapt["kbps"])}
+                      "qd": None if qd is None else round(qd * 1000), "sent_kbps": round(adapt["kbps"]),
+                      "fps": STATS.get("fps"), "kbps": STATS.get("kbps"),
+                      "fps_3m": STATS.get("fps_3m"), "kbps_3m": STATS.get("kbps_3m"), "source": hub.source}
 
 
           def adapt_loop():
@@ -1589,16 +1628,32 @@ jobs:
 
 
           def stats_loop():
-              """v15.5: every 10 s, one line in server.log and /tmp/live.json (run.sh publishes it in status.json)."""
+              """v15.5: every 10 s, one line in server.log and /tmp/live.json (run.sh publishes it in status.json).
+              v19.9: plus the numbers worth quoting - fps and kbps for the last 10 s, and the average over the last
+              3 minutes of a healthy source, so a good stretch can be read straight out of status.json."""
               prev = (0, 0)
+              prev_t = time.time()
+              hist = collections.deque(maxlen=18)          # 18 samples x 10 s = 3 minutes
               while True:
                   time.sleep(10)
                   try:
+                      now = time.time()
+                      dt = max(0.5, now - prev_t)
+                      fps = (hub.frames - prev[0]) / dt
+                      kbps = (hub.bytes - prev[1]) * 8 / 1000.0 / dt
+                      if hub.source in ("scrcpy", "screenrecord") and fps > 0:
+                          hist.append((fps, kbps))
+                      f3 = sum(h[0] for h in hist) / len(hist) if hist else 0.0
+                      k3 = sum(h[1] for h in hist) / len(hist) if hist else 0.0
                       d = {"source": hub.source, "frames": hub.frames, "bytes": hub.bytes,
                            "dframes": hub.frames - prev[0], "dbytes": hub.bytes - prev[1], "clients": len(hub.clients),
+                           "fps": round(fps, 1), "kbps": round(kbps), "fps_3m": round(f3, 1), "kbps_3m": round(k3),
+                           "samples_3m": len(hist), "level": cur()["id"], "restarts": hub.restarts,
                            "luma": diag.get("screen_luma"), "wake": diag.get("wakefulness"), "variant": cfg["variant"],
                            "live_clients": len(live.clients), "live_frames": live.frames, "live_kb": live.bytes // 1024, "live_enc": live.enc, "live_cap_ms": round(live.cap_ms), "live_err": live.err[:60], "shots": shot_stats["n"], "shot_bytes": shot_stats["bytes"], "err": (hub.err or "")[:80], "t": int(time.time())}
                       prev = (hub.frames, hub.bytes)
+                      prev_t = now
+                      STATS.update({"fps": d["fps"], "kbps": d["kbps"], "fps_3m": d["fps_3m"], "kbps_3m": d["kbps_3m"]})
                       log("stats " + " ".join("%s=%s" % kv for kv in d.items()))
                       tmp = "/tmp/live.json.tmp"
                       open(tmp, "w").write(json.dumps(d))
@@ -2521,7 +2576,7 @@ jobs:
           function openDecoder(codec){
             if(dec){try{dec.close();}catch(e){}}
             dec=new VideoDecoder({
-              output:f=>{ if(pending)pending.close(); pending=f; fpsCount++; if(!gotFrame){gotFrame=true;wsFails=0;decErrors=0;} requestAnimationFrame(draw);},
+              output:f=>{ if(pending)pending.close(); pending=f; fpsCount++; if(!gotFrame){gotFrame=true;wsFails=0;decErrors=0;probeBackoff=8000;} requestAnimationFrame(draw);},
               error:e=>{decErrors++;cfgKey='';console.log('decoder error',e);setInfo('decoder error: '+(e&&e.message||e));window.lastErr=String(e&&e.message||e);if(decErrors>=3)fallback('decoder errors');}
             });
             dec.configure({codec,optimizeForLatency:true});
@@ -2625,7 +2680,36 @@ jobs:
           }
           function stopH264(){if(jsp){try{jsp.destroy();}catch(e){}jsp=null;}cv2.style.display='none';livePending=null;const w=ws;ws=null;if(w){try{w.close();}catch(e){}}if(dec){try{dec.close();}catch(e){}dec=null;}cfgKey='';clearInterval(timer);}
           function fallback(why){
-            console.log('fallback:',why);stopH264();setInfo(why);startPoll();
+            console.log('fallback:',why);stopH264();setInfo(why);startPoll();userPicked=false;scheduleProbe();
+          }
+          // v19.9: while the picture runs on images, quietly watch for the server's H.264 source to come back and
+          // switch to it on its own. The probe is a throwaway socket that is never shown, so nothing flickers; the
+          // wait doubles from 8 s to 60 s so a server with no video cannot be hammered.
+          let userPicked=false,probeSock=null,probeSched=null,probeTmo=null,probeBackoff=8000;
+          function canH264(){return ('VideoDecoder' in window)&&('WebSocket' in window);}
+          function scheduleProbe(){
+            if(probeSched||probeTmo||!canH264()||userPicked)return;
+            probeSched=setTimeout(()=>{probeSched=null;probeH264();},probeBackoff);
+          }
+          function probeH264(){
+            if(!canH264()||userPicked||mode==='h264')return;
+            const proto=location.protocol==='https:'?'wss:':'ws:';
+            let sock=null;
+            try{sock=new WebSocket(proto+'//'+location.host+'/ws?probe=1');}catch(e){return;}
+            probeSock=sock;sock.binaryType='arraybuffer';
+            let done=false;
+            const fin=ok=>{
+              if(done)return;done=true;
+              if(probeTmo){clearTimeout(probeTmo);probeTmo=null;}
+              try{sock.close();}catch(e){}
+              if(probeSock===sock)probeSock=null;
+              if(ok&&!userPicked&&mode!=='h264'){probeBackoff=8000;setInfo('H.264 is back, switching to video');startMode('h264');}
+              else{probeBackoff=Math.min(probeBackoff*2,60000);scheduleProbe();}
+            };
+            probeTmo=setTimeout(()=>fin(false),5000);          // no frame in 5 s: the server has no live H.264 source yet
+            sock.onmessage=ev=>{if(typeof ev.data!=='string')fin(true);};
+            sock.onclose=()=>fin(false);
+            sock.onerror=()=>{};
           }
 
           // ---------- polling fallback (v5)
@@ -2669,9 +2753,9 @@ jobs:
               status();
             }
           }
-          function startPoll(){ptrs.clear();mode='poll';cv.style.display='none';cv2.style.display='none';img.style.display='block';activeEl=img;pollRun++;pollLoop(pollRun);setModeLabel();try{localStorage.setItem('cp_mode','poll');}catch(e){}status();}
+          function startPoll(){ptrs.clear();mode='poll';cv.style.display='none';cv2.style.display='none';img.style.display='block';activeEl=img;pollRun++;pollLoop(pollRun);setModeLabel();status();}
           function stopPoll(){pollRun++;}
-          const MODES=[['live','Live JPEG'],['mpeg','Live MPEG'],['poll','Images'],['h264','H.264 (experimental)']];
+          const MODES=[['h264','H.264 video'],['live','Live JPEG'],['mpeg','Live MPEG'],['poll','Images']];
           function curModeKey(){return mode==='live'?(liveFmt==='mpeg'?'mpeg':'live'):mode==='h264'?'h264':'poll';}
           function setModeLabel(){const k=curModeKey();const i=MODES.findIndex(m=>m[0]===k);modeBtn.textContent=MODES[i][1]+' \u25BE';}
           function startMode(k){
@@ -2680,7 +2764,9 @@ jobs:
             if(k==='live')startLive('jpg');else if(k==='mpeg')startLive('mpeg');else if(k==='h264')startH264();else startPoll();
             setModeLabel();
           }
-          modeBtn.onclick=()=>{const k=curModeKey();const i=MODES.findIndex(m=>m[0]===k);startMode(MODES[(i+1)%MODES.length][0]);};
+          modeBtn.onclick=()=>{const k=curModeKey();const i=MODES.findIndex(m=>m[0]===k);const next=MODES[(i+1)%MODES.length][0];
+            userPicked=true;if(probeSched){clearTimeout(probeSched);probeSched=null;}if(probeTmo){clearTimeout(probeTmo);probeTmo=null;}if(probeSock){try{probeSock.close();}catch(e){}probeSock=null;}
+            startMode(next);};
 
           // ---------- v15.6 live path: no WebCodecs. JPEG pictures are decoded by the browser itself, MPEG1 by jsmpeg (WASM/JS).
           function LiveSrc(url,opts){this.destination=null;this.streaming=true;this.completed=false;this.established=false;this.progress=0;}
@@ -2864,8 +2950,9 @@ jobs:
           document.getElementById('remeasure').onclick=()=>autoSpeed(true);
           const forced=forcedMode;
           login().then(ok=>{if(!ok){st.textContent='Wrong password. Open the link from the app again.';return;}
-            let pm='live';try{pm=localStorage.getItem('cp_mode')||'live';}catch(e){}
-            if(!MODES.some(m=>m[0]===pm))pm='live';
+            // v19.9: H.264 is the default when the browser can decode it; images are a fallback, not the starting point
+            let pm=('VideoDecoder' in window)?'h264':'live';try{pm=localStorage.getItem('cp_mode')||pm;}catch(e){}
+            if(!MODES.some(m=>m[0]===pm))pm=('VideoDecoder' in window)?'h264':'live';
             if(forced&&MODES.some(m=>m[0]===forced))pm=forced;
             startMode(pm);setTimeout(()=>autoSpeed(false),4000);});
           </script></body></html>
@@ -3599,11 +3686,34 @@ jobs:
           echo "run.sh started $(date)"
           RUN_START=$(date +%s)
           API="${ANDROID_API:-34}"
-          EMU_OPTS="-no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect"
+          # v19.8: swiftshader_indirect (deprecated in emulator 36.4.9) is the renderer that segfaults in restored
+          # sessions; the crash log ends in a Chromium VkInstance teardown, the signature Google tracks in issue
+          # 583903265, where ANGLE-based modes did not crash and Google recommends lavapipe on headless hosts.
+          EMU_GPU="${EMU_GPU:-lavapipe}"
+          EMU_OPTS="-no-window -no-audio -no-boot-anim -no-snapshot -gpu $EMU_GPU -feature -Vulkan"
+          EMU_OPTS_SAFE="-no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect"
+          GPU_FALLBACK=1
+          if [ "$EMU_GPU" = "lavapipe" ] && ! ls /usr/share/vulkan/icd.d/lvp_icd*.json >/dev/null 2>&1; then
+            # swangle is ANGLE on the SwiftShader Vulkan driver the emulator ships itself, so it needs nothing installed
+            echo "Mesa's lavapipe driver is not installed on this runner, using swangle instead"
+            EMU_GPU=swangle
+            EMU_OPTS="-no-window -no-audio -no-boot-anim -no-snapshot -gpu $EMU_GPU -feature -Vulkan"
+          fi
           WORK=/mnt/phonesave
           sudo mkdir -p "$WORK" 2>/dev/null && sudo chown "$(id -u):$(id -g)" "$WORK" 2>/dev/null || { WORK=/tmp/phonesave; mkdir -p "$WORK"; }
           SAVE_ENABLED="${SAVE_PHONE:-yes}"
           fail() { echo "$1" > /tmp/fail_msg; echo "FATAL: $1"; bash /tmp/publish.sh failed "$1" || true; exit 1; }
+
+          # v19.8: say which renderer the emulator actually picked, so the phone-status log proves the mode took effect
+          emu_renderer() { grep -m1 -E "vulkan_mode_selected|gles_mode_selected" /tmp/emulator2.log 2>/dev/null | sed 's/^/emulator renderer: /' || true; }
+          # v19.8: if the new renderer cannot boot, go back to the one that always has - never leave the phone dead
+          use_safe_gpu() {
+            [ "$GPU_FALLBACK" = 1 ] || return 1
+            GPU_FALLBACK=0; EMU_OPTS="$EMU_OPTS_SAFE"
+            echo "the phone did not start on the new graphics mode, falling back to swiftshader_indirect"
+            bash /tmp/publish.sh booting "The phone did not start on the new graphics mode, trying the old one..." || true
+            return 0
+          }
 
           find_img() { find "$HOME/.android/avd" -name userdata-qemu.img 2>/dev/null | head -1; }
 
@@ -3764,6 +3874,7 @@ jobs:
               echo "restored phone: try 1 failed (code $R1)"
               rdiag "try 1 failed" 
               cp /tmp/emulator2.log /tmp/emulator2-try1.log 2>/dev/null
+              use_safe_gpu || true
               stage "starting the restored phone (try 2)"
               launch2; R2=$?
               if [ "$R2" != 0 ]; then
@@ -3774,6 +3885,7 @@ jobs:
             fi
             stop_ticker
             echo "restored phone booted"
+            emu_renderer
           fi
 
           timeout 300 adb wait-for-device
@@ -3844,24 +3956,28 @@ jobs:
             echo "emulator watchdog: the phone process died, restarting it (try $CRASHES of 2) $(date)"
             cp /tmp/emulator2.log "/tmp/emulator2-crash$CRASHES.log" 2>/dev/null
             bash /tmp/publish.sh booting "The phone crashed, restarting it (try $CRASHES of 2)..." || true
-            pkill -9 -f 'qemu-system' 2>/dev/null; sleep 2
-            rm -rf "$HOME/.android/avd"/*.avd/*.lock 2>/dev/null
-            timeout 20 adb kill-server >/dev/null 2>&1; sleep 1; timeout 20 adb start-server >/dev/null 2>&1
-            nohup "$EMU" -avd "$AVDNAME" $EMU_OPTS > /tmp/emulator2.log 2>&1 &
-            sleep 5
-            if wait_boot 240; then
-              # same first-boot setup as a normal start, so the phone opens on the launcher
-              adb shell settings put global device_provisioned 1 >/dev/null 2>&1 || true
-              adb shell settings put secure user_setup_complete 1 >/dev/null 2>&1 || true
-              adb shell settings put global user_setup_complete 1 >/dev/null 2>&1 || true
-              adb shell settings put global stay_on_while_plugged_in 7 >/dev/null 2>&1 || true
-              adb shell settings put system screen_off_timeout 2147483647 >/dev/null 2>&1 || true
-              adb shell input keyevent KEYCODE_HOME >/dev/null 2>&1 || true
-              echo "emulator watchdog: the phone is back"
-              bash /tmp/publish.sh ready "The phone crashed and was restarted." || true
-              return 0
-            fi
-            echo "emulator watchdog: restart try $CRASHES did not boot"
+            for gpu_try in 1 2; do
+              pkill -9 -f 'qemu-system' 2>/dev/null; sleep 2
+              rm -rf "$HOME/.android/avd"/*.avd/*.lock 2>/dev/null
+              timeout 20 adb kill-server >/dev/null 2>&1; sleep 1; timeout 20 adb start-server >/dev/null 2>&1
+              nohup "$EMU" -avd "$AVDNAME" $EMU_OPTS > /tmp/emulator2.log 2>&1 &
+              sleep 5
+              if wait_boot 240; then
+                # same first-boot setup as a normal start, so the phone opens on the launcher
+                adb shell settings put global device_provisioned 1 >/dev/null 2>&1 || true
+                adb shell settings put secure user_setup_complete 1 >/dev/null 2>&1 || true
+                adb shell settings put global user_setup_complete 1 >/dev/null 2>&1 || true
+                adb shell settings put global stay_on_while_plugged_in 7 >/dev/null 2>&1 || true
+                adb shell settings put system screen_off_timeout 2147483647 >/dev/null 2>&1 || true
+                adb shell input keyevent KEYCODE_HOME >/dev/null 2>&1 || true
+                echo "emulator watchdog: the phone is back"
+                emu_renderer
+                bash /tmp/publish.sh ready "The phone crashed and was restarted." || true
+                return 0
+              fi
+              echo "emulator watchdog: restart try $CRASHES did not boot (graphics attempt $gpu_try)"
+              use_safe_gpu || break
+            done
             return 1
           }
           restart_tunnel() {
@@ -3946,6 +4062,9 @@ jobs:
             fi
           done
           if [ -f /tmp/stop_requested ]; then echo "stop requested (app, page or idle)"; else echo "timer ended"; fi
+
+          # v19.9: one line in run.log with the video numbers worth quoting: the last 10 s and the 3-minute average
+          VID=$(python3 -c "import json;d=json.load(open('/tmp/live.json'));print('video: %s fps / %s kbps now, 3-min average %s fps / %s kbps, level %s, source restarts %s' % (d.get('fps'), d.get('kbps'), d.get('fps_3m'), d.get('kbps_3m'), d.get('level'), d.get('restarts')))" 2>/dev/null) && echo "$VID"
 
           # ------------------------------------------------------------------ save
           if [ "$SAVE_ENABLED" != "yes" ]; then
