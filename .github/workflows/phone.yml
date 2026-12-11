@@ -1103,10 +1103,10 @@ jobs:
                   hub.clients.add(c)
               if not gop:                     # v19.10: nothing to paint until a keyframe arrives, so ask for one
                   if wc_viewer:
-                      # v19.25: no preload, and no immediate restart either - the encoder emits a keyframe within a second.
-                      # Only if 5 s pass with no key does the old restart fallback run.
-                      log("wc viewer joined, no preload - waiting for the next keyframe")
-                      threading.Thread(target=hub._key_watch, kwargs={"delay": 5.0}, daemon=True).start()
+                      # v19.27: no preload and NO restart fallback at all. Measured on the runner: a source restart costs
+                      # ~10 s before its first IDR reaches the page (v19.24 12.8 s, v19.25 7.6 s, v19.26 13.2 s), while the
+                      # natural stream delivers one in ~1.4 s (v19.21, restarts=0). So a wc viewer just waits.
+                      log("wc viewer joined, no preload - waiting for the natural keyframe, no restart")
                   else:
                       hub.want_key()
               wake_screen()  # v15.2: a fresh viewer should never stare at a slept (black) screen
