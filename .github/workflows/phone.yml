@@ -376,10 +376,8 @@ jobs:
                       log("viewer joined with no fresh keyframe, restarting the video source now")
                       self.last_restart_t = time.time()
                       restart_source("viewer joined with no fresh keyframe")
-                      # v19.18: frag_keyframe flushes a fragment only when the NEXT keyframe arrives, and the emulator's next one
-                      # is ~10 s away. One extra restart 1.2 s later gives ffmpeg that second keyframe, so the first fragment
-                      # (which starts on the first keyframe) is written almost at once. Exactly once per viewer join.
-                      threading.Thread(target=self._key_pair, args=(time.time(),), daemon=True).start()
+                      # v19.19: the v19.18 second restart ("keyframe pair") is gone. v19.16 painted without it and v19.18 did
+                      # not paint with it, so it is the prime suspect and this build is the bisect: v19.16 plus the storm guard.
                   finally:
                       with self.lock:
                           self.key_watch = False
@@ -402,17 +400,6 @@ jobs:
                   finally:
                       with self.lock:
                           self.key_watch = False
-
-              def _key_pair(self, started_at):
-                  try:
-                      time.sleep(1.2)
-                      if fmp4.frags or fmp4.clients == set() or not self.clients:
-                          return                  # a fragment is already out, nobody left, or no viewer waiting
-                      log("forcing a second keyframe so the first fragment can be flushed")
-                      self.last_restart_t = time.time()
-                      restart_source("second keyframe for the first fragment")
-                  except Exception as e:
-                      log("key pair:", e)
 
               def idle_for(self):
                   return time.time() - self.last_frame if self.last_frame else 1e9
@@ -3199,6 +3186,9 @@ jobs:
           }
           function startVideoSrc(why){
             vProg=true;vStage='src';clearTimeout(vWatch);
+            // v19.19: one viewer per page. A retry used to leave the previous /stream.mp4 request open, so the server saw
+            // several viewers (and restarted the encoder for each). Drop the old source and stop it before asking again.
+            try{vid.pause();vid.removeAttribute('src');vid.load();}catch(e){}
             try{
               vid.dataset.on='1';
               vid.onloadeddata=()=>{if(tFirstMs==null)tFirstMs=Math.round(performance.now()-tStart);vStage='src-play';};
@@ -3218,6 +3208,7 @@ jobs:
           }
           function stopStreamOnly(){
             clearInterval(vidTimer);
+            try{vid.pause();vid.removeAttribute('src');vid.load();}catch(e){}   // v19.19: close the open /stream.mp4 request
             try{if(vAbort)vAbort.abort();}catch(e){}
             vAbort=null;sb=null;
             try{if(ms&&ms.readyState==='open')ms.endOfStream();}catch(e){}
