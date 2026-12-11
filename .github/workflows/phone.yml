@@ -3380,7 +3380,8 @@ jobs:
               const buf=new Uint8Array(ev.data);
               if(buf.length<2)return;
               const keyFlag=buf[0]===1;
-              const d=buf.subarray(1);
+              const d=buf.subarray(5);      // v19.30: flag byte + 4-byte big-endian sequence number, then Annex-B
+
               // split the access unit into NALs (4- or 3-byte start codes) and keep SPS/PPS for the codec string
               let i=0;const nals=[];
               while(i+3<d.length){
@@ -3424,7 +3425,8 @@ jobs:
               wcTs+=33333;                       // monotonic timeline; only ordering matters for a live view
               // v19.23: avc framing - 4-byte length prefix per NAL, SPS/PPS/AUD dropped (they live in the description)
               let sz=0;const keep=[];
-              for(const n of nals){const t=n[0]&0x1f;if(t===7||t===8||t===9)continue;keep.push(n);sz+=4+n.length;}
+              // v19.30: only VCL slices go in the sample (SPS/PPS live in the avcC description); AUD, SEI and filler are dropped
+              for(const n of nals){const t=n[0]&0x1f;if(t!==1&&t!==5)continue;keep.push(n);sz+=4+n.length;}
               if(!sz)return;
               const smp=new Uint8Array(sz);let off=0;
               for(const n of keep){smp[off++]=(n.length>>>24)&255;smp[off++]=(n.length>>>16)&255;smp[off++]=(n.length>>>8)&255;smp[off++]=n.length&255;smp.set(n,off);off+=n.length;}
