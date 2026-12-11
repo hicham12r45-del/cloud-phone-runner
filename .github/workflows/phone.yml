@@ -371,10 +371,10 @@ jobs:
                       with self.lock:
                           self.key_watch = False
 
-              def _key_watch(self):
+              def _key_watch(self, delay=2.5):
                   try:
                       t0 = time.time()
-                      while time.time() - t0 < 2.5:
+                      while time.time() - t0 < delay:
                           time.sleep(0.25)
                           with self.lock:
                               # v19.11: a cached GOP is only enough if the attached viewers actually took it
@@ -677,7 +677,8 @@ jobs:
                           for c in clients:
                               c.offer(kmsg or last, False)   # offer() drops it for a client that has no key yet
                           hub.repeats += 1
-                      nokey = [c for c in clients if not getattr(c, "have_key", True)]
+                      # v19.25: a wc viewer waits for the natural keyframe (gop is 1 s); it must not trigger a source restart
+                      nokey = [c for c in clients if not getattr(c, "have_key", True) and not getattr(c, "wc", False)]
                       if nokey and idle < 3.0 and time.time() - hub.last_key_try > 10:
                           hub.last_key_try = time.time()
                           log("attached viewer has no keyframe while frames are flowing, asking for one")
@@ -1096,13 +1097,16 @@ jobs:
               # it cost 13 dead chunks and ~3.5 s of first picture. Instead wait for the natural keyframe (gop is 1 s),
               # and only restart the source if none turns up (_key_watch is exactly that fallback).
               wc_viewer = "wc=1" in (getattr(h, "path", "") or "")
+              c.wc = wc_viewer
               with hub.lock:
                   gop = [] if wc_viewer else list(hub.gop)
                   hub.clients.add(c)
               if not gop:                     # v19.10: nothing to paint until a keyframe arrives, so ask for one
                   if wc_viewer:
+                      # v19.25: no preload, and no immediate restart either - the encoder emits a keyframe within a second.
+                      # Only if 5 s pass with no key does the old restart fallback run.
                       log("wc viewer joined, no preload - waiting for the next keyframe")
-                      threading.Thread(target=hub._key_watch, daemon=True).start()
+                      threading.Thread(target=hub._key_watch, kwargs={"delay": 5.0}, daemon=True).start()
                   else:
                       hub.want_key()
               wake_screen()  # v15.2: a fresh viewer should never stare at a slept (black) screen
