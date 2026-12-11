@@ -3278,6 +3278,7 @@ jobs:
           // Self-contained on purpose: the hub's H.264 over the existing WebSocket, Annex-B parsed here, SPS/PPS taken in-band,
           // VideoDecoder fed timestamped chunks, drawn straight to the canvas. No ffmpeg, no remux, no fragment policy.
           let wcWs=null,wcDec=null,wcSps=null,wcPps=null,wcDrawn=0,wcOut=0,wcFirst=null,wcT0=0,wcErr='',wcTs=0,wcTimer=null,wcKey=false;
+          let wcErrs=0,wcNal='',wcPing=null;   // v19.22: error count and the NAL types of the chunk that threw
           function wcReset(why){
             // v19.21: after a source restart the decoder must be rebuilt - feeding deltas across the discontinuity is exactly
             // the "Decoding error" that stopped the first measurement.
@@ -3287,13 +3288,13 @@ jobs:
             if(why)wcErr=why;
           }
           function wcStop(){
-            clearInterval(wcTimer);wcTimer=null;
+            clearInterval(wcTimer);wcTimer=null;clearInterval(wcPing);wcPing=null;
             try{if(wcWs)wcWs.close();}catch(e){}wcWs=null;
             try{if(wcDec)wcDec.close();}catch(e){}wcDec=null;
           }
           function wcStatus(){
             const el2=performance.now()-wcT0;
-            const txt='WebCodecs | first '+(wcFirst==null?'-':wcFirst+'ms')+' | drawn '+wcDrawn+' | chunks '+wcOut+' | '+(el2>1000?(wcDrawn/(el2/1000)).toFixed(1):'0')+' fps'+(wcErr?' | last err '+wcErr:'');
+            const txt='WebCodecs | first '+(wcFirst==null?'-':wcFirst+'ms')+' | drawn '+wcDrawn+' | chunks '+wcOut+' | errs '+wcErrs+' | '+(el2>1000?(wcDrawn/(el2/1000)).toFixed(1):'0')+' fps'+(wcErr?' | last err '+wcErr:'');
             // v19.21: own the overlay - the page's own status() repaints its element every second and would hide these numbers
             let box=document.getElementById('wcstat');
             if(!box){
@@ -3306,7 +3307,7 @@ jobs:
           }
           function wcStart(){
             wcStop();
-            wcDrawn=0;wcOut=0;wcFirst=null;wcErr='';wcT0=performance.now();wcTs=0;wcSps=null;wcPps=null;
+            wcDrawn=0;wcOut=0;wcFirst=null;wcErr='';wcT0=performance.now();wcTs=0;wcSps=null;wcPps=null;wcErrs=0;wcNal='';
             mode='wc';
             const v=document.getElementById('vid'),im=document.getElementById('img'),c2=document.getElementById('cv2');
             if(v)v.style.display='none';if(im)im.style.display='none';if(c2)c2.style.display='none';
@@ -3314,6 +3315,14 @@ jobs:
             const proto=location.protocol==='https:'?'wss:':'ws:';
             wcWs=new WebSocket(proto+'//'+location.host+'/ws');
             wcWs.binaryType='arraybuffer';
+            // v19.22: ask for an IDR the moment we connect instead of waiting for the encoder's next 1 s keyframe,
+            // and keep pinging so the hub keeps this socket warm.
+            wcWs.onopen=()=>{
+              const ask=()=>{if(wcWs&&wcWs.readyState===1&&wcDrawn===0){try{wcWs.send(JSON.stringify({t:'key'}));}catch(e){}}};
+              ask();[700,1500,3000].forEach(ms=>setTimeout(ask,ms));
+              clearInterval(wcPing);
+              wcPing=setInterval(()=>{if(wcWs&&wcWs.readyState===1){try{wcWs.send(JSON.stringify({t:'ping',ts:Date.now()}));}catch(e){}}},4000);
+            };
             wcWs.onmessage=ev=>{
               if(typeof ev.data==='string'){
                 try{const m=JSON.parse(ev.data);if(m&&m.t==='restart')wcReset('');}catch(e){}
@@ -3321,7 +3330,7 @@ jobs:
               }
               const buf=new Uint8Array(ev.data);
               if(buf.length<2)return;
-              const key=buf[0]===1;
+              const keyFlag=buf[0]===1;
               const d=buf.subarray(1);
               // split the access unit into NALs (4- or 3-byte start codes) and keep SPS/PPS for the codec string
               let i=0;const nals=[];
@@ -3334,6 +3343,10 @@ jobs:
                 } else i++;
               }
               for(const n of nals){const t=n[0]&0x1f;if(t===7)wcSps=n;else if(t===8)wcPps=n;}
+              // v19.22: an access unit is a key only when it really carries an IDR (NAL type 5). Trusting the flag byte alone
+              // fed a non-IDR AU to a fresh decoder, which threw "a key frame is required" and cost the first second.
+              const key=nals.some(n=>(n[0]&0x1f)===5);
+              wcNal=nals.map(n=>(n[0]&0x1f)).join(',')+(keyFlag?'/f1':'/f0');
               if(!wcDec&&wcSps&&wcPps){
                 const hex=b=>b.toString(16).padStart(2,'0');
                 const codec='avc1.'+hex(wcSps[1])+hex(wcSps[2])+hex(wcSps[3]);
@@ -3348,7 +3361,7 @@ jobs:
                       }catch(e){wcErr='draw '+e;}
                       f.close();
                     },
-                    error:e=>{wcReset(String(e&&e.message||e).slice(0,80));}
+                    error:e=>{wcErrs++;wcReset('nals['+wcNal+'] '+String(e&&e.message||e).slice(0,70));}
                   });
                   // no description: the decoder takes Annex-B with SPS/PPS in band, which is what the hub sends
                   wcDec.configure({codec:codec,optimizeForLatency:true});
@@ -3360,7 +3373,7 @@ jobs:
               wcOut++;
               wcTs+=33333;                       // monotonic timeline; only ordering matters for a live view
               try{wcDec.decode(new EncodedVideoChunk({type:key?'key':'delta',timestamp:wcTs,data:d}));}
-              catch(e){wcErr='dec '+e;}
+              catch(e){wcErrs++;wcErr='nals['+wcNal+'] '+e;}
             };
             wcWs.onclose=()=>{if(mode==='wc')wcErr=wcErr||'socket closed';};
             wcTimer=setInterval(wcStatus,500);
