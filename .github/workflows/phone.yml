@@ -3282,7 +3282,8 @@ jobs:
           function wcReset(why){
             // v19.21: after a source restart the decoder must be rebuilt - feeding deltas across the discontinuity is exactly
             // the "Decoding error" that stopped the first measurement.
-            wcKey=false;wcTs=0;
+            // v19.23: and the rebuild needs the NEW stream's SPS/PPS, so drop the cached ones too.
+            wcKey=false;wcTs=0;wcSps=null;wcPps=null;
             try{if(wcDec)wcDec.close();}catch(e){}
             wcDec=null;
             if(why)wcErr=why;
@@ -3304,6 +3305,15 @@ jobs:
             }
             box.textContent=txt;
             const el=document.getElementById('st');if(el)el.textContent=txt;
+          }
+          function wcAvcC(sps,pps){
+            // v19.23: Chrome wants an avcC description for avc-formatted H.264. Build it from the stream's own SPS/PPS.
+            const n=sps.length+pps.length+11, out=new Uint8Array(n);
+            let o=0;
+            out[o++]=1;out[o++]=sps[1];out[o++]=sps[2];out[o++]=sps[3];out[o++]=0xff;out[o++]=0xe1;
+            out[o++]=(sps.length>>8)&0xff;out[o++]=sps.length&0xff;out.set(sps,o);o+=sps.length;
+            out[o++]=1;out[o++]=(pps.length>>8)&0xff;out[o++]=pps.length&0xff;out.set(pps,o);
+            return out;
           }
           function wcStart(){
             wcStop();
@@ -3350,6 +3360,7 @@ jobs:
               if(!wcDec&&wcSps&&wcPps){
                 const hex=b=>b.toString(16).padStart(2,'0');
                 const codec='avc1.'+hex(wcSps[1])+hex(wcSps[2])+hex(wcSps[3]);
+                const desc=wcAvcC(wcSps,wcPps);
                 try{
                   wcDec=new VideoDecoder({
                     output:f=>{
@@ -3364,7 +3375,7 @@ jobs:
                     error:e=>{wcErrs++;wcReset('nals['+wcNal+'] '+String(e&&e.message||e).slice(0,70));}
                   });
                   // no description: the decoder takes Annex-B with SPS/PPS in band, which is what the hub sends
-                  wcDec.configure({codec:codec,optimizeForLatency:true});
+                  wcDec.configure({codec:codec,description:desc,optimizeForLatency:true,avc:{format:'avc'}});   // v19.23: avcC description, avc framing
                 }catch(e){wcErr='cfg '+e;return;}
               }
               if(!wcDec||wcDec.state!=='configured')return;
@@ -3372,12 +3383,23 @@ jobs:
               if(key)wcKey=true;
               wcOut++;
               wcTs+=33333;                       // monotonic timeline; only ordering matters for a live view
-              try{wcDec.decode(new EncodedVideoChunk({type:key?'key':'delta',timestamp:wcTs,data:d}));}
+              // v19.23: avc framing - 4-byte length prefix per NAL, SPS/PPS/AUD dropped (they live in the description)
+              let sz=0;const keep=[];
+              for(const n of nals){const t=n[0]&0x1f;if(t===7||t===8||t===9)continue;keep.push(n);sz+=4+n.length;}
+              if(!sz)return;
+              const smp=new Uint8Array(sz);let off=0;
+              for(const n of keep){smp[off++]=(n.length>>>24)&255;smp[off++]=(n.length>>>16)&255;smp[off++]=(n.length>>>8)&255;smp[off++]=n.length&255;smp.set(n,off);off+=n.length;}
+              try{wcDec.decode(new EncodedVideoChunk({type:key?'key':'delta',timestamp:wcTs,data:smp}));}
               catch(e){wcErrs++;wcErr='nals['+wcNal+'] '+e;}
             };
             wcWs.onclose=()=>{if(mode==='wc')wcErr=wcErr||'socket closed';};
             wcTimer=setInterval(wcStatus,500);
             wcStatus();
+            // v19.23: deterministic restart test from inside the page (?wcrst=1): change level down and back up 30 s in.
+            if(/[?&]wcrst=1/.test(location.search)){
+              setTimeout(()=>{try{if(wcWs&&wcWs.readyState===1)wcWs.send(JSON.stringify({t:'preset',v:'min'}));}catch(e){}},30000);
+              setTimeout(()=>{try{if(wcWs&&wcWs.readyState===1)wcWs.send(JSON.stringify({t:'preset',v:'med'}));}catch(e){}},38000);
+            }
           }
           function startH264WebCodecs(){
             tStart=performance.now();tFirstMs=null;decErr='';sameRun=0;lastHash=0;lastLuma=null;outN=0;lastChunk='';lastDraw=0;
