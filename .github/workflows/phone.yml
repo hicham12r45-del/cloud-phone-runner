@@ -2920,6 +2920,7 @@ jobs:
           // Nothing secret stays in the address bar, the query string or sessionStorage.
           let T='';
           const forcedMode=new URLSearchParams(location.search).get('mode');
+          const WC_MODE=/[?&]wc=1/.test(location.search);   // v19.21: direct WebCodecs viewer, off by default
           {const m=/[#&]t=([^&]*)/.exec(location.hash);if(m){try{T=decodeURIComponent(m[1]);}catch(e){T=m[1];}}
            const lq=new URLSearchParams(location.search).get('t');if(lq)T=T||lq;}
           try{history.replaceState(null,'',location.pathname);}catch(e){}
@@ -3272,6 +3273,99 @@ jobs:
             if(vid.readyState<2&&performance.now()-tStart>12000)return fallback('video stalled');
             status();
           }
+
+          // ---------------------------------------------------------------- v19.21: direct WebCodecs viewer
+          // Self-contained on purpose: the hub's H.264 over the existing WebSocket, Annex-B parsed here, SPS/PPS taken in-band,
+          // VideoDecoder fed timestamped chunks, drawn straight to the canvas. No ffmpeg, no remux, no fragment policy.
+          let wcWs=null,wcDec=null,wcSps=null,wcPps=null,wcDrawn=0,wcOut=0,wcFirst=null,wcT0=0,wcErr='',wcTs=0,wcTimer=null,wcKey=false;
+          function wcReset(why){
+            // v19.21: after a source restart the decoder must be rebuilt - feeding deltas across the discontinuity is exactly
+            // the "Decoding error" that stopped the first measurement.
+            wcKey=false;wcTs=0;
+            try{if(wcDec)wcDec.close();}catch(e){}
+            wcDec=null;
+            if(why)wcErr=why;
+          }
+          function wcStop(){
+            clearInterval(wcTimer);wcTimer=null;
+            try{if(wcWs)wcWs.close();}catch(e){}wcWs=null;
+            try{if(wcDec)wcDec.close();}catch(e){}wcDec=null;
+          }
+          function wcStatus(){
+            const el2=performance.now()-wcT0;
+            const txt='WebCodecs | first '+(wcFirst==null?'-':wcFirst+'ms')+' | drawn '+wcDrawn+' | chunks '+wcOut+' | '+(el2>1000?(wcDrawn/(el2/1000)).toFixed(1):'0')+' fps'+(wcErr?' | last err '+wcErr:'');
+            // v19.21: own the overlay - the page's own status() repaints its element every second and would hide these numbers
+            let box=document.getElementById('wcstat');
+            if(!box){
+              box=document.createElement('div');box.id='wcstat';
+              box.style.cssText='position:absolute;left:0;top:0;z-index:9;font:12px monospace;color:#0f0;background:rgba(0,0,0,.55);padding:2px 4px;white-space:pre-wrap;max-width:100%';
+              const scr=document.getElementById('scr')||document.body;scr.appendChild(box);
+            }
+            box.textContent=txt;
+            const el=document.getElementById('st');if(el)el.textContent=txt;
+          }
+          function wcStart(){
+            wcStop();
+            wcDrawn=0;wcOut=0;wcFirst=null;wcErr='';wcT0=performance.now();wcTs=0;wcSps=null;wcPps=null;
+            mode='wc';
+            const v=document.getElementById('vid'),im=document.getElementById('img'),c2=document.getElementById('cv2');
+            if(v)v.style.display='none';if(im)im.style.display='none';if(c2)c2.style.display='none';
+            cv.style.display='';
+            const proto=location.protocol==='https:'?'wss:':'ws:';
+            wcWs=new WebSocket(proto+'//'+location.host+'/ws');
+            wcWs.binaryType='arraybuffer';
+            wcWs.onmessage=ev=>{
+              if(typeof ev.data==='string'){
+                try{const m=JSON.parse(ev.data);if(m&&m.t==='restart')wcReset('');}catch(e){}
+                return;                                                  // hello/stats/restart: this path needs none of it
+              }
+              const buf=new Uint8Array(ev.data);
+              if(buf.length<2)return;
+              const key=buf[0]===1;
+              const d=buf.subarray(1);
+              // split the access unit into NALs (4- or 3-byte start codes) and keep SPS/PPS for the codec string
+              let i=0;const nals=[];
+              while(i+3<d.length){
+                if(d[i]===0&&d[i+1]===0&&(d[i+2]===1||(d[i+2]===0&&i+3<d.length&&d[i+3]===1))){
+                  const sc=d[i+2]===1?3:4,s0=i+sc;let j=s0;
+                  while(j+3<d.length&&!(d[j]===0&&d[j+1]===0&&(d[j+2]===1||(d[j+2]===0&&j+3<d.length&&d[j+3]===1))))j++;
+                  nals.push(d.subarray(s0,j+3<d.length?j:d.length));
+                  i=j;
+                } else i++;
+              }
+              for(const n of nals){const t=n[0]&0x1f;if(t===7)wcSps=n;else if(t===8)wcPps=n;}
+              if(!wcDec&&wcSps&&wcPps){
+                const hex=b=>b.toString(16).padStart(2,'0');
+                const codec='avc1.'+hex(wcSps[1])+hex(wcSps[2])+hex(wcSps[3]);
+                try{
+                  wcDec=new VideoDecoder({
+                    output:f=>{
+                      wcDrawn++;
+                      if(wcFirst==null)wcFirst=Math.round(performance.now()-wcT0);
+                      try{
+                        if(cv.width!==f.displayWidth||cv.height!==f.displayHeight){cv.width=f.displayWidth;cv.height=f.displayHeight;}
+                        ctx.drawImage(f,0,0,cv.width,cv.height);
+                      }catch(e){wcErr='draw '+e;}
+                      f.close();
+                    },
+                    error:e=>{wcReset(String(e&&e.message||e).slice(0,80));}
+                  });
+                  // no description: the decoder takes Annex-B with SPS/PPS in band, which is what the hub sends
+                  wcDec.configure({codec:codec,optimizeForLatency:true});
+                }catch(e){wcErr='cfg '+e;return;}
+              }
+              if(!wcDec||wcDec.state!=='configured')return;
+              if(!key&&!wcKey)return;                                    // never start a rebuilt decoder on a delta frame
+              if(key)wcKey=true;
+              wcOut++;
+              wcTs+=33333;                       // monotonic timeline; only ordering matters for a live view
+              try{wcDec.decode(new EncodedVideoChunk({type:key?'key':'delta',timestamp:wcTs,data:d}));}
+              catch(e){wcErr='dec '+e;}
+            };
+            wcWs.onclose=()=>{if(mode==='wc')wcErr=wcErr||'socket closed';};
+            wcTimer=setInterval(wcStatus,500);
+            wcStatus();
+          }
           function startH264WebCodecs(){
             tStart=performance.now();tFirstMs=null;decErr='';sameRun=0;lastHash=0;lastLuma=null;outN=0;lastChunk='';lastDraw=0;
             ptrs.clear();mode='h264';cv.style.display='';cv2.style.display='none';img.style.display='none';activeEl=cv;gotFrame=false;nFrames=0;lastSeq=ackedSeq=0;skipToKey=false;blackSince=0;blackChecks=0;autoFell=false;drawn=0;wakeAsked=0;lastWake=0;status();
@@ -3602,6 +3696,7 @@ jobs:
             let pm='h264';try{pm=localStorage.getItem('cp_mode')||pm;}catch(e){}
             if(!MODES.some(m=>m[0]===pm))pm='h264';
             if(forced&&MODES.some(m=>m[0]===forced))pm=forced;
+            if(WC_MODE){wcStart();return;}                 // v19.21: measured path, never the default
             startMode(pm);setTimeout(()=>autoSpeed(false),4000);});
           </script></body></html>
           PAGEHTML
