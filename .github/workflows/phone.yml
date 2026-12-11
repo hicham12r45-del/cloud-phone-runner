@@ -360,18 +360,7 @@ jobs:
                       if self.last_restart_t and (time.time() - self.last_restart_t) < 10.0:
                           log("viewer joined %.1fs after the last restart - not restarting again" % (time.time() - self.last_restart_t))
                           return
-                      gop = list(self.gop) if fresh else []
                       self.key_watch = True
-                  if gop:
-                      # v19.16: a keyframe that is at most 1 s old can prime the remuxer, so it starts on a keyframe at once
-                      log("viewer joined with a fresh keyframe, priming the remuxer from the cached GOP (%d AUs)" % len(gop))
-                      try:
-                          fmp4.prime(gop)
-                      except Exception as e:
-                          log("fmp4 prime:", e)
-                      with self.lock:
-                          self.key_watch = False
-                      return
                   try:
                       log("viewer joined with no fresh keyframe, restarting the video source now")
                       self.last_restart_t = time.time()
@@ -2263,30 +2252,12 @@ jobs:
                       self.init_done = False
                       self.err = ""
                       self.started = False      # v19.15: each new remuxer starts at a keyframe, never mid-GOP
-                      self.unfiltered = False
                       self.t_fed = 0.0
                       self.t_first = 0.0
-                      threading.Thread(target=self._guard, daemon=True).start()
                       threading.Thread(target=self._out, daemon=True).start()
                       threading.Thread(target=self._err, daemon=True).start()
                       log("fmp4: ffmpeg remuxer started")
                       return True
-
-              def _guard(self):
-                  """v19.16 guardrail: v19.14's behaviour is the floor. If the keyframe-gated remuxer has produced no fragment
-                  2 s after it was first fed, stop gating and feed every AU, so a slow picture always beats a black screen."""
-                  try:
-                      t0 = time.time()
-                      while time.time() - t0 < 2.0:
-                          time.sleep(0.1)
-                          if self.frags or self.t_first:
-                              return
-                      if self.frags or not self.t_fed:
-                          return
-                      self.unfiltered = True
-                      log("fmp4: no fragment 2 s after the first AU, feeding unfiltered like v19.14 (ffmpeg said: %r)" % (self.err or ""))
-                  except Exception as e:
-                      log("fmp4 guard:", e)
 
               def prime(self, gop):
                   """v19.16: hand the remuxer a cached GOP that starts with a keyframe, so it never waits for the next one."""
@@ -2305,13 +2276,12 @@ jobs:
                       return
                   # v19.15: ffmpeg must never begin mid-GOP - a remuxer fed a P-frame cannot decode it, which is where the
                   # "non-existing PPS 0 referenced" / "no frame!" lines came from. Hold everything until the first keyframe AU.
-                  if not self.started and not self.unfiltered:
-                      if not key:
-                          return
-                      self.started = True
-                      log("fmp4: first keyframe AU, feeding the remuxer from here")
+                  # v19.20: no keyframe gating. v19.15-v19.19 held AUs back until a keyframe arrived and every one of those
+                  # builds produced fragments the browser could not use, while v19.16 - whose guardrail had already switched to
+                  # feeding everything - painted at 16.3 s. ffmpeg is fed every AU, exactly as it was when it worked.
                   if not self.t_fed:
                       self.t_fed = time.time()
+                      log("fmp4: first AU fed to the remuxer")
                   try:
                       p.stdin.write(data)
                   except Exception:
