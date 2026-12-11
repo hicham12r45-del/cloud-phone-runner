@@ -171,7 +171,9 @@ jobs:
           # v19.9: a 360x800 picture at 20 fps and about 1.2 Mbps is the sweet spot on a 4-core runner; "low" is the
           # same shape a step down (324x720, 800 kbps) for weak links, and ultra stays as the emergency floor.
           DEFAULT_LEVEL = int(os.environ.get("START_LEVEL", "3"))  # index 3 = med (800 px, 20 fps, 1.2 Mbps, 1 s keyframes)
-          cfg = {"level": DEFAULT_LEVEL, "auto": True, "variant": 0, "saver": False, "sr_next": False}
+          cfg = {"level": DEFAULT_LEVEL, "auto": True, "variant": 0, "saver": False, "sr_next": False,
+                 # v19.28: which MediaCodec AVC encoder scrcpy must use. "" = let scrcpy pick (the old behaviour).
+                 "encoder": os.environ.get("SC_ENCODER", "")}
           # v19.9: the last measured video numbers, so /ws stats messages and live.json can be read without arithmetic
           STATS = {}
           cfg_lock = threading.Lock()
@@ -456,7 +458,20 @@ jobs:
                   cmd.append("video_codec_options=" + REP)
               if v == 1:
                   cmd.append("video_codec_options=" + REP)
+              enc = (cfg.get("encoder") or "").strip()
+              if enc:
+                  cmd.append("video_encoder=" + enc)      # v19.28: swap the AVC encoder to one that honours i-frame-interval
               log("scrcpy encoder variant", v)
+              log("scrcpy encoder requested:", enc or "(scrcpy default)")
+              if not sources.get("enc_logged"):
+                  sources["enc_logged"] = True
+                  try:    # v19.28: what AVC encoders does this device actually expose? one line, so a run tells us what to try
+                      lst = adb("shell", "sh", "-c",
+                                "dumpsys media.codec 2>/dev/null | grep -iE 'c2\\.|OMX\\.' | grep -iE 'avc|h264' | grep -i encoder | head -12",
+                                timeout=15)
+                      log("avc encoders:", (lst or "").replace("\n", " | ")[:900])
+                  except Exception as e:
+                      log("avc encoders: failed", e)
               log("scrcpy cmd:", " ".join(cmd[1:]))
               logf = open("/tmp/scrcpy.log", "ab", buffering=0)
               proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT)
@@ -1147,6 +1162,12 @@ jobs:
                                       hub.want_key()          # v19.12: the page is configured but has drawn nothing
                               elif t == "preset":
                                   apply_preset(str(d.get("v", "auto")))
+                              elif t == "enc":
+                                  # v19.28: swap the encoder live so one run can compare encoders without a rebuild
+                                  with cfg_lock:
+                                      cfg["encoder"] = str(d.get("v", "") or "")
+                                  log("encoder set to %r, restarting the source" % cfg["encoder"])
+                                  restart_source("encoder swap")
                               elif t == "touch":
                                   safe_cmd(d, c)
                               else:
