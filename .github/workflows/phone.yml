@@ -1140,7 +1140,11 @@ jobs:
                                   c.on_ack(int(d.get("s", 0)))
                                   c.rx_info = d
                               elif t == "key":
-                                  hub.want_key()          # v19.12: the page is configured but has drawn nothing
+                                  # v19.26: a wc viewer asking for a key must not restart the encoder - want_key() restarts the
+                                  # source, which is exactly the 3-4 s it was trying to avoid. It just waits for the natural
+                                  # keyframe (gop is 1 s); the delayed _key_watch thread is the only fallback.
+                                  if not getattr(c, "wc", False):
+                                      hub.want_key()          # v19.12: the page is configured but has drawn nothing
                               elif t == "preset":
                                   apply_preset(str(d.get("v", "auto")))
                               elif t == "touch":
@@ -3341,8 +3345,7 @@ jobs:
             // v19.22: ask for an IDR the moment we connect instead of waiting for the encoder's next 1 s keyframe,
             // and keep pinging so the hub keeps this socket warm.
             wcWs.onopen=()=>{
-              const ask=()=>{if(wcWs&&wcWs.readyState===1&&wcDrawn===0){try{wcWs.send(JSON.stringify({t:'key'}));}catch(e){}}};
-              ask();[700,1500,3000].forEach(ms=>setTimeout(ask,ms));
+              // v19.26: no key asks. Every ask made the server restart the encoder, which is the wait it was meant to skip.
               clearInterval(wcPing);
               wcPing=setInterval(()=>{if(wcWs&&wcWs.readyState===1){try{wcWs.send(JSON.stringify({t:'ping',ts:Date.now()}));}catch(e){}}},4000);
             };
