@@ -2240,7 +2240,10 @@ jobs:
                           return False
                       cmd = [ff, "-hide_banner", "-loglevel", "error", "-f", "h264", "-i", "pipe:0",
                              "-c", "copy", "-f", "mp4",
-                             "-movflags", "+frag_keyframe+empty_moov+default_base_moof+omit_tfhd_offset",
+                             # v19.17: no +frag_keyframe - that cut fragments only at a keyframe, and the emulator emits one
+                             # roughly every 10 s on a static screen, which was the whole 14-20 s wait for a first picture.
+                             # -frag_duration cuts on time instead, so the first fragment lands a few hundred ms after frame one.
+                             "-movflags", "+empty_moov+default_base_moof+omit_tfhd_offset",
                              "-frag_duration", "200000", "-flush_packets", "1", "pipe:1"]
                       self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                                    stderr=subprocess.PIPE, bufsize=0)
@@ -2964,6 +2967,7 @@ jobs:
             let t='';
             if(showStats){
               if(mode==='h264'&&vid&&vid.dataset.on==='1'){
+                if(vid.readyState>=2&&decErr.indexOf('no video')===0)decErr='';   // v19.17: a recovered stream drops the stale text
                 let buf=0;try{const b=vid.buffered;if(b.length)buf=Math.max(0,b.end(b.length-1)-vid.currentTime);}catch(e){}
                 t='H.264 video | rs'+vid.readyState+' t'+(vid.currentTime||0).toFixed(1)+'s buf'+buf.toFixed(1)+'s q'+vAppQ.length+' | '+(vid.videoWidth||0)+'x'+(vid.videoHeight||0)+' | '+(vMime.replace('video/mp4; codecs=','')||'-')+' | stage '+vStage+' cpt '+vCpt;
                 if(tFirstMs!=null)t+=' | 1st '+tFirstMs+'ms';
@@ -3182,7 +3186,9 @@ jobs:
             // not keep the old "no video" text in the status line.
             vWatch=setTimeout(()=>{
               let n=0;try{n=vid.buffered.length;}catch(e){}
-              if(vid.readyState<2&&n===0)imgFallback('no video data from the element (readyState '+vid.readyState+', canPlayType '+vCpt+')');
+              if(vid.readyState>=2||n>0)return;                                  // v19.17: data arrived, nothing to report
+              if(FB)imgFallback('no video data from the element (readyState '+vid.readyState+', canPlayType '+vCpt+')');
+              else{setInfo('video: no data yet, still waiting');}
             },8000);
           }
           function stopStreamOnly(){
