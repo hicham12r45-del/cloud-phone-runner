@@ -1113,15 +1113,17 @@ jobs:
               # and only restart the source if none turns up (_key_watch is exactly that fallback).
               wc_viewer = "wc=1" in (getattr(h, "path", "") or "")
               c.wc = wc_viewer
+              # v19.29: preload again for wc viewers. hub.reset() clears the GOP on every source restart, so what is in
+              # hub.gop always belongs to the CURRENT encoder session - it decodes, and a late join paints from it at once
+              # instead of waiting for an IDR this encoder never emits on a static screen.
               with hub.lock:
-                  gop = [] if wc_viewer else list(hub.gop)
+                  gop = list(hub.gop)
                   hub.clients.add(c)
               if not gop:                     # v19.10: nothing to paint until a keyframe arrives, so ask for one
                   if wc_viewer:
-                      # v19.27: no preload and NO restart fallback at all. Measured on the runner: a source restart costs
-                      # ~10 s before its first IDR reaches the page (v19.24 12.8 s, v19.25 7.6 s, v19.26 13.2 s), while the
-                      # natural stream delivers one in ~1.4 s (v19.21, restarts=0). So a wc viewer just waits.
-                      log("wc viewer joined, no preload - waiting for the natural keyframe, no restart")
+                      # v19.29: empty GOP (source just restarted) - wait for the first key, restart only as a last resort
+                      log("wc viewer joined with an empty GOP - waiting for a key, restart fallback in 5 s")
+                      threading.Thread(target=hub._key_watch, kwargs={"delay": 5.0}, daemon=True).start()
                   else:
                       hub.want_key()
               wake_screen()  # v15.2: a fresh viewer should never stare at a slept (black) screen
