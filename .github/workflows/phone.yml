@@ -1091,11 +1091,20 @@ jobs:
               hello = {"t": "hello", "source": hub.source, "pw": dev["pw"], "ph": dev["ph"], "err": hub.err, "v": 8}
               hello.update(status_dict())
               c.send_frame(0x1, json.dumps(hello).encode())
+              # v19.24: a WebCodecs viewer (?wc=1) must not be handed the hub's cached GOP. That cache belongs to the
+              # encoder session the server is about to replace for this viewer, and on the runner it cannot be decoded -
+              # it cost 13 dead chunks and ~3.5 s of first picture. Instead wait for the natural keyframe (gop is 1 s),
+              # and only restart the source if none turns up (_key_watch is exactly that fallback).
+              wc_viewer = "wc=1" in (getattr(h, "path", "") or "")
               with hub.lock:
-                  gop = list(hub.gop)
+                  gop = [] if wc_viewer else list(hub.gop)
                   hub.clients.add(c)
               if not gop:                     # v19.10: nothing to paint until a keyframe arrives, so ask for one
-                  hub.want_key()
+                  if wc_viewer:
+                      log("wc viewer joined, no preload - waiting for the next keyframe")
+                      threading.Thread(target=hub._key_watch, daemon=True).start()
+                  else:
+                      hub.want_key()
               wake_screen()  # v15.2: a fresh viewer should never stare at a slept (black) screen
               c.preload(gop)
               threading.Thread(target=c.sender, daemon=True).start()
@@ -3323,7 +3332,7 @@ jobs:
             if(v)v.style.display='none';if(im)im.style.display='none';if(c2)c2.style.display='none';
             cv.style.display='';
             const proto=location.protocol==='https:'?'wss:':'ws:';
-            wcWs=new WebSocket(proto+'//'+location.host+'/ws');
+            wcWs=new WebSocket(proto+'//'+location.host+'/ws?wc=1');   // v19.24: tell the hub this viewer wants no cached GOP
             wcWs.binaryType='arraybuffer';
             // v19.22: ask for an IDR the moment we connect instead of waiting for the encoder's next 1 s keyframe,
             // and keep pinging so the hub keeps this socket warm.
