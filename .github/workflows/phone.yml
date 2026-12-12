@@ -2960,7 +2960,9 @@ jobs:
           // Nothing secret stays in the address bar, the query string or sessionStorage.
           let T='';
           const forcedMode=new URLSearchParams(location.search).get('mode');
-          const WC_MODE=/[?&]wc=1/.test(location.search);   // v19.21: direct WebCodecs viewer, off by default
+          const WC_MODE=/[?&]wc=1/.test(location.search);   // v19.21: force the direct WebCodecs viewer
+          const WC_OFF=/[?&]wc=0/.test(location.search);    // v19.31: force the old <video> path instead
+          const WC_CAP=(typeof VideoDecoder!=='undefined'); // v19.31: WebCodecs is the default viewer when the browser has it
           {const m=/[#&]t=([^&]*)/.exec(location.hash);if(m){try{T=decodeURIComponent(m[1]);}catch(e){T=m[1];}}
            const lq=new URLSearchParams(location.search).get('t');if(lq)T=T||lq;}
           try{history.replaceState(null,'',location.pathname);}catch(e){}
@@ -3317,7 +3319,7 @@ jobs:
           // ---------------------------------------------------------------- v19.21: direct WebCodecs viewer
           // Self-contained on purpose: the hub's H.264 over the existing WebSocket, Annex-B parsed here, SPS/PPS taken in-band,
           // VideoDecoder fed timestamped chunks, drawn straight to the canvas. No ffmpeg, no remux, no fragment policy.
-          let wcWs=null,wcDec=null,wcSps=null,wcPps=null,wcDrawn=0,wcOut=0,wcFirst=null,wcT0=0,wcErr='',wcTs=0,wcTimer=null,wcKey=false;
+          let wcWs=null,wcDec=null,wcSps=null,wcPps=null,wcDrawn=0,wcOut=0,wcFirst=null,wcT0=0,wcErr='',wcTs=0,wcTimer=null,wcKey=false,wcNoPic=null;
           let wcErrs=0,wcNal='',wcPing=null;   // v19.22: error count and the NAL types of the chunk that threw
           function wcReset(why){
             // v19.21: after a source restart the decoder must be rebuilt - feeding deltas across the discontinuity is exactly
@@ -3329,7 +3331,7 @@ jobs:
             if(why)wcErr=why;
           }
           function wcStop(){
-            clearInterval(wcTimer);wcTimer=null;clearInterval(wcPing);wcPing=null;
+            clearInterval(wcTimer);wcTimer=null;clearInterval(wcPing);wcPing=null;clearTimeout(wcNoPic);wcNoPic=null;
             try{if(wcWs)wcWs.close();}catch(e){}wcWs=null;
             try{if(wcDec)wcDec.close();}catch(e){}wcDec=null;
           }
@@ -3355,8 +3357,23 @@ jobs:
             out[o++]=1;out[o++]=(pps.length>>8)&0xff;out[o++]=pps.length&0xff;out.set(pps,o);
             return out;
           }
-          function wcStart(){
+          // v19.31: a silent black screen is the complaint, so never sit on one. If no frame is drawn in 6 s, switch to the
+          // standard player once and say on screen that it happened.
+          function wcNoPicFallback(why){
+            if(wcDrawn>0)return;
+            const msg='WebCodecs gave no picture in 6s ('+why+') - switched to the standard player';
+            try{tmsg(msg);}catch(e){}
+            const el=document.getElementById('st');if(el)el.textContent=msg;
+            try{wcStop();}catch(e){}
+            try{startMode('h264');setTimeout(()=>autoSpeed(false),4000);}catch(e){}
+          }
+          async function wcStart(){
             wcStop();
+            if(!WC_CAP){wcNoPicFallback('this browser has no WebCodecs');return;}          // v19.31
+            try{
+              const sup=await VideoDecoder.isConfigSupported({codec:'avc1.42E01E',optimizeForLatency:true});   // v19.31
+              if(!sup||!sup.supported){wcNoPicFallback('this browser cannot decode H.264');return;}
+            }catch(e){}
             wcDrawn=0;wcOut=0;wcFirst=null;wcErr='';wcT0=performance.now();wcTs=0;wcSps=null;wcPps=null;wcErrs=0;wcNal='';
             mode='wc';
             const v=document.getElementById('vid'),im=document.getElementById('img'),c2=document.getElementById('cv2');
@@ -3405,6 +3422,7 @@ jobs:
                   wcDec=new VideoDecoder({
                     output:f=>{
                       wcDrawn++;
+                      clearTimeout(wcNoPic);wcNoPic=null;   // v19.31: a picture arrived, the fallback is not needed
                       if(wcFirst==null)wcFirst=Math.round(performance.now()-wcT0);
                       try{
                         if(cv.width!==f.displayWidth||cv.height!==f.displayHeight){cv.width=f.displayWidth;cv.height=f.displayHeight;}
@@ -3435,6 +3453,7 @@ jobs:
             };
             wcWs.onclose=()=>{if(mode==='wc')wcErr=wcErr||'socket closed';};
             wcTimer=setInterval(wcStatus,500);
+            clearTimeout(wcNoPic);wcNoPic=setTimeout(()=>wcNoPicFallback(wcErr||'no frames'),6000);   // v19.31
             wcStatus();
             // v19.23: deterministic restart test from inside the page (?wcrst=1): change level down and back up 30 s in.
             if(/[?&]wcrst=1/.test(location.search)){
@@ -3772,7 +3791,8 @@ jobs:
             let pm='h264';try{pm=localStorage.getItem('cp_mode')||pm;}catch(e){}
             if(!MODES.some(m=>m[0]===pm))pm='h264';
             if(forced&&MODES.some(m=>m[0]===forced))pm=forced;
-            if(WC_MODE){wcStart();return;}                 // v19.21: measured path, never the default
+            if(WC_OFF){startMode(pm);setTimeout(()=>autoSpeed(false),4000);return;}   // v19.31: ?wc=0 asks for the old path
+            if(WC_MODE||WC_CAP){wcStart();return;}         // v19.31: WebCodecs by default when the browser can decode it
             startMode(pm);setTimeout(()=>autoSpeed(false),4000);});
           </script></body></html>
           PAGEHTML
