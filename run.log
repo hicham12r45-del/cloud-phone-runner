@@ -1,0 +1,60 @@
+Swap:           3071           0        3071
+total 6275720
+drwxr-xr-x 5 runner runner       4096 Dec 12 18:23 .
+drwxr-xr-x 3 runner runner       4096 Dec 12 18:22 ..
+-rw------- 1 runner runner          0 Dec 12 18:22 bootcompleted.ini
+-rw-r--r-- 1 runner runner   69206016 Dec 12 18:09 cache.img
+-rw-r--r-- 1 runner runner       3649 Dec 12 18:22 config.ini
+-rw-r--r-- 1 runner runner        244 Dec 12 18:22 emu-launch-params.txt
+-rw-r--r-- 1 runner runner        113 Dec 12 18:23 emulator-user.ini
+-rw-r--r-- 1 runner runner   18874368 Dec 12 18:09 encryptionkey.img
+-rw-r--r-- 1 runner runner       4213 Dec 12 18:22 hardware-qemu.ini
+-rw-r--r-- 1 runner runner    1862668 Dec 12 18:22 initrd
+drwxr-xr-x 3 runner runner       4096 Dec 12 18:23 modem_simulator
+-rw-r--r-- 1 runner runner          0 Dec 12 18:22 multiinstance.lock
+-rw-r--r-- 1 runner runner         38 Dec 12 18:22 netsim.ini
+-rw-r--r-- 1 runner runner          1 Dec 12 18:22 qemu-version.txt
+-rw-r--r-- 1 runner runner          0 Dec 12 18:22 read-snapshot.txt
+drwxr--r-- 2 runner runner       4096 Dec 12 18:23 snapshots
+drwxr-xr-x 2 runner runner       4096 Dec 12 18:23 tmpAdbCmds
+-rw-r--r-- 1 runner runner 6423248896 Dec 12 18:09 userdata-qemu.img
+-rw-r--r-- 1 runner runner          9 Dec 12 18:22 version_num.cache
+emulator processes: 0
+* daemon not running; starting now at tcp:5037
+* daemon started successfully
+List of devices attached
+
+emulator2.log (last 25):
+[restore +26s] starting the restored phone (try 1)
+restored phone booted
+emulator renderer: vulkan_mode_selected:lavapipe gles_mode_selected:swangle
+=== device diagnostics ===
+google/sdk_gphone64_x86_64/emu64xa:15/AE3A.240806.036/12592187:user/release-keys
+35
+x86_64
+package:com.google.android.apps.nexuslauncher
+package:com.android.settings
+package:com.android.settings.auto_generated_rro_product__
+package:com.android.vending
+package:com.google.android.gms
+package:com.google.android.devicelockcontroller
+package:com.google.android.gms.supervision
+package:com.android.nfc
+priority=1 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=true
+com.android.settings/.homepage.SettingsHomepageActivity
+priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=true
+com.android.vending/.AssetBrowserActivity
+Physical size: 1080x2400
+Package com.android.settings new state: enabled
+Package com.android.vending new state: enabled
+-rw-r--r-- 1 runner runner 90980 Dec 12 18:20 /tmp/scrcpy-server.jar
+status: {"source": "scrcpy", "err": "", "frames": 6, "bytes": 18874, "idle": 0.0, "clients": 0, "control": true, "saver": false, "root": false, "time": {"end": 0, "now": 1797099838}, "recording": false, "level": "med", "auto": true, "qdelay": null, "screen": [1080, 2400], "log": "18:23:51 phone_server v16.0
+[server] INFO: Device: [Google] google sdk_gphone64_x86_64 (Android 15)
+18:23:51 phone_server v16.0 starting, port 8080 source pref auto
+18:23:51 screen size {'pw': 1080, 'ph': 2400}
+18:23:52 scrcpy encoder variant 0
+18:23:52 scrcpy encoder requested: (scrcpy default)
+18:23:56 avc encoders: 
+18:23:56 scrcpy cmd: shell CLASSPATH=/data/local/tmp/scrcpy-server.jar app_process / com.genymobile.scrcpy.Server 3.3.4 log_level=info tunnel_forward=true audio=false control=true raw_stream=true cleanup=false stay_awake=true power_off_on_close=false max_size=800 video_bit_rate=1200000 max_fps=20 video_codec=h264 video_codec_options=i-frame-interval:int=1,profile:int=1,level:int=512,repeat-previous-frame-after:long=200000
+18:23:57 scrcpy video connected
+apply_config: nothing to apply
