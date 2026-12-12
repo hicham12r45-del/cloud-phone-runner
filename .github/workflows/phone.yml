@@ -171,7 +171,9 @@ jobs:
           # v19.9: a 360x800 picture at 20 fps and about 1.2 Mbps is the sweet spot on a 4-core runner; "low" is the
           # same shape a step down (324x720, 800 kbps) for weak links, and ultra stays as the emergency floor.
           DEFAULT_LEVEL = int(os.environ.get("START_LEVEL", "3"))  # index 3 = med (800 px, 20 fps, 1.2 Mbps, 1 s keyframes)
-          cfg = {"level": DEFAULT_LEVEL, "auto": True, "variant": 0, "saver": False, "sr_next": False}
+          cfg = {"level": DEFAULT_LEVEL, "auto": True, "variant": 0, "saver": False, "sr_next": False,
+                 # v19.28: which MediaCodec AVC encoder scrcpy must use. "" = let scrcpy pick (the old behaviour).
+                 "encoder": os.environ.get("SC_ENCODER", "")}
           # v19.9: the last measured video numbers, so /ws stats messages and live.json can be read without arithmetic
           STATS = {}
           cfg_lock = threading.Lock()
@@ -229,6 +231,8 @@ jobs:
                   self.frames = 0
                   self.bytes = 0
                   self.last_frame = 0.0
+                  self.last_key_t = 0.0
+                  self.last_restart_t = 0.0  # v19.18: when the video source was last restarted for a viewer      # v19.16: when the newest keyframe arrived (freshness test for a joining viewer)
                   self.source = "none"
                   self.err = "starting"
                   self.size = (0, 0)
@@ -306,7 +310,7 @@ jobs:
                       if key and self.sps and self.pps:
                           data = self.sps + self.pps + data
                       if fmp4.clients or (fmp4.proc and fmp4.proc.poll() is None):
-                          fmp4.feed(data)          # v19.12: Annex-B in, fMP4 out for the <video> viewers
+                          fmp4.feed(data, key)     # v19.12: Annex-B in, fMP4 out for the <video> viewers (v19.15: keyframe-gated)
                       msg = (b"\x01" if key else b"\x00") + data
                       with self.lock:
                           self.last_msg = msg
@@ -316,6 +320,7 @@ jobs:
                           if key:
                               self.gop = [msg]
                               self.last_key_msg = msg
+                              self.last_key_t = time.time()
                               self.gop_bytes = len(msg)
                           elif self.gop:
                               if self.gop_bytes > 12_000_000:
@@ -339,19 +344,39 @@ jobs:
                       self.clients.discard(c)
 
               def want_key(self):
-                  """v19.10: a viewer joined while the hub holds no GOP, so it cannot paint anything until a keyframe arrives.
-                  The encoder only emits one when the picture changes, so on a static screen that never comes: wait 2.5 s and,
-                  if nothing arrived, restart the video source (a fresh encoder always emits a keyframe straight away)."""
+                  """v19.15: a viewer joined. If the hub holds no keyframe the remuxer cannot start (it is keyframe-gated),
+                  so restart the video source immediately instead of waiting 2.5 s first - the wait was pure added latency
+                  on the way to the first picture, and a fresh encoder emits a keyframe straight away."""
                   with self.lock:
-                      if self.key_watch:
+                      if self.key_watch or self.restarting:
+                          return
+                      fresh = bool(self.last_key_t) and (time.time() - self.last_key_t) < 1.0
+                      if fresh and self.gop and all(getattr(c, "have_key", True) for c in self.clients):
+                          return                  # every attached viewer already has a keyframe to decode
+                      # v19.18 storm guard: the page retries /stream.mp4 several times when it gets no data, and every retry
+                      # used to restart the encoder, which killed the stream that retry was waiting for. One restart per 10 s,
+                      # and never while the remuxer already has fragments for a connected viewer.
+                      if fmp4.clients and fmp4.frags:
+                          log("viewer joined, remuxer already serving fragments - no restart")
+                          return
+                      if self.last_restart_t and (time.time() - self.last_restart_t) < 10.0:
+                          log("viewer joined %.1fs after the last restart - not restarting again" % (time.time() - self.last_restart_t))
                           return
                       self.key_watch = True
-                  threading.Thread(target=self._key_watch, daemon=True).start()
+                  try:
+                      log("viewer joined with no fresh keyframe, restarting the video source now")
+                      self.last_restart_t = time.time()
+                      restart_source("viewer joined with no fresh keyframe")
+                      # v19.19: the v19.18 second restart ("keyframe pair") is gone. v19.16 painted without it and v19.18 did
+                      # not paint with it, so it is the prime suspect and this build is the bisect: v19.16 plus the storm guard.
+                  finally:
+                      with self.lock:
+                          self.key_watch = False
 
-              def _key_watch(self):
+              def _key_watch(self, delay=2.5):
                   try:
                       t0 = time.time()
-                      while time.time() - t0 < 2.5:
+                      while time.time() - t0 < delay:
                           time.sleep(0.25)
                           with self.lock:
                               # v19.11: a cached GOP is only enough if the attached viewers actually took it
@@ -433,7 +458,20 @@ jobs:
                   cmd.append("video_codec_options=" + REP)
               if v == 1:
                   cmd.append("video_codec_options=" + REP)
+              enc = (cfg.get("encoder") or "").strip()
+              if enc:
+                  cmd.append("video_encoder=" + enc)      # v19.28: swap the AVC encoder to one that honours i-frame-interval
               log("scrcpy encoder variant", v)
+              log("scrcpy encoder requested:", enc or "(scrcpy default)")
+              if not sources.get("enc_logged"):
+                  sources["enc_logged"] = True
+                  try:    # v19.28: what AVC encoders does this device actually expose? one line, so a run tells us what to try
+                      lst = adb("shell", "sh", "-c",
+                                "dumpsys media.codec 2>/dev/null | grep -iE 'c2\\.|OMX\\.' | grep -iE 'avc|h264' | grep -i encoder | head -12",
+                                timeout=15)
+                      log("avc encoders:", (lst or "").replace("\n", " | ")[:900])
+                  except Exception as e:
+                      log("avc encoders: failed", e)
               log("scrcpy cmd:", " ".join(cmd[1:]))
               logf = open("/tmp/scrcpy.log", "ab", buffering=0)
               proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT)
@@ -654,7 +692,8 @@ jobs:
                           for c in clients:
                               c.offer(kmsg or last, False)   # offer() drops it for a client that has no key yet
                           hub.repeats += 1
-                      nokey = [c for c in clients if not getattr(c, "have_key", True)]
+                      # v19.25: a wc viewer waits for the natural keyframe (gop is 1 s); it must not trigger a source restart
+                      nokey = [c for c in clients if not getattr(c, "have_key", True) and not getattr(c, "wc", False)]
                       if nokey and idle < 3.0 and time.time() - hub.last_key_try > 10:
                           hub.last_key_try = time.time()
                           log("attached viewer has no keyframe while frames are flowing, asking for one")
@@ -1068,11 +1107,25 @@ jobs:
               hello = {"t": "hello", "source": hub.source, "pw": dev["pw"], "ph": dev["ph"], "err": hub.err, "v": 8}
               hello.update(status_dict())
               c.send_frame(0x1, json.dumps(hello).encode())
+              # v19.24: a WebCodecs viewer (?wc=1) must not be handed the hub's cached GOP. That cache belongs to the
+              # encoder session the server is about to replace for this viewer, and on the runner it cannot be decoded -
+              # it cost 13 dead chunks and ~3.5 s of first picture. Instead wait for the natural keyframe (gop is 1 s),
+              # and only restart the source if none turns up (_key_watch is exactly that fallback).
+              wc_viewer = "wc=1" in (getattr(h, "path", "") or "")
+              c.wc = wc_viewer
+              # v19.29: preload again for wc viewers. hub.reset() clears the GOP on every source restart, so what is in
+              # hub.gop always belongs to the CURRENT encoder session - it decodes, and a late join paints from it at once
+              # instead of waiting for an IDR this encoder never emits on a static screen.
               with hub.lock:
                   gop = list(hub.gop)
                   hub.clients.add(c)
               if not gop:                     # v19.10: nothing to paint until a keyframe arrives, so ask for one
-                  hub.want_key()
+                  if wc_viewer:
+                      # v19.29: empty GOP (source just restarted) - wait for the first key, restart only as a last resort
+                      log("wc viewer joined with an empty GOP - waiting for a key, restart fallback in 5 s")
+                      threading.Thread(target=hub._key_watch, kwargs={"delay": 5.0}, daemon=True).start()
+                  else:
+                      hub.want_key()
               wake_screen()  # v15.2: a fresh viewer should never stare at a slept (black) screen
               c.preload(gop)
               threading.Thread(target=c.sender, daemon=True).start()
@@ -1104,9 +1157,19 @@ jobs:
                                   c.on_ack(int(d.get("s", 0)))
                                   c.rx_info = d
                               elif t == "key":
-                                  hub.want_key()          # v19.12: the page is configured but has drawn nothing
+                                  # v19.26: a wc viewer asking for a key must not restart the encoder - want_key() restarts the
+                                  # source, which is exactly the 3-4 s it was trying to avoid. It just waits for the natural
+                                  # keyframe (gop is 1 s); the delayed _key_watch thread is the only fallback.
+                                  if not getattr(c, "wc", False):
+                                      hub.want_key()          # v19.12: the page is configured but has drawn nothing
                               elif t == "preset":
                                   apply_preset(str(d.get("v", "auto")))
+                              elif t == "enc":
+                                  # v19.28: swap the encoder live so one run can compare encoders without a rebuild
+                                  with cfg_lock:
+                                      cfg["encoder"] = str(d.get("v", "") or "")
+                                  log("encoder set to %r, restarting the source" % cfg["encoder"])
+                                  restart_source("encoder swap")
                               elif t == "touch":
                                   safe_cmd(d, c)
                               else:
@@ -2203,6 +2266,11 @@ jobs:
                   self.err = ""
                   self.frags = 0
                   self.bytes = 0
+                  self.started = False      # v19.15: has the first keyframe AU been handed to this ffmpeg yet?
+                  self.unfiltered = False   # v19.16: guardrail - feed every AU, exactly like v19.14, if nothing came out
+                  self.t_fed = 0.0          # v19.16: when the first AU was handed to this ffmpeg
+                  self.t_viewer = 0.0
+                  self.t_first = 0.0
 
               def start(self):
                   with self.lock:
@@ -2214,6 +2282,8 @@ jobs:
                           return False
                       cmd = [ff, "-hide_banner", "-loglevel", "error", "-f", "h264", "-i", "pipe:0",
                              "-c", "copy", "-f", "mp4",
+                             # v19.18: +frag_keyframe is back. v19.17 dropped it and the browser then received no usable data at
+                             # all, so the policy stays as it was; the start-up cost is attacked by forcing an early keyframe pair.
                              "-movflags", "+frag_keyframe+empty_moov+default_base_moof+omit_tfhd_offset",
                              "-frag_duration", "200000", "-flush_packets", "1", "pipe:1"]
                       self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -2221,15 +2291,37 @@ jobs:
                       self.init = b""
                       self.init_done = False
                       self.err = ""
+                      self.started = False      # v19.15: each new remuxer starts at a keyframe, never mid-GOP
+                      self.t_fed = 0.0
+                      self.t_first = 0.0
                       threading.Thread(target=self._out, daemon=True).start()
                       threading.Thread(target=self._err, daemon=True).start()
                       log("fmp4: ffmpeg remuxer started")
                       return True
 
-              def feed(self, data):
+              def prime(self, gop):
+                  """v19.16: hand the remuxer a cached GOP that starts with a keyframe, so it never waits for the next one."""
+                  self.start()
+                  for i, m in enumerate(gop):
+                      if not m:
+                          continue
+                      key = m[0] == 1
+                      self.feed(m[1:], key)
+                      if i == 0 and not key:
+                          break
+
+              def feed(self, data, key=False):
                   p = self.proc
                   if not p or p.poll() is not None:
                       return
+                  # v19.15: ffmpeg must never begin mid-GOP - a remuxer fed a P-frame cannot decode it, which is where the
+                  # "non-existing PPS 0 referenced" / "no frame!" lines came from. Hold everything until the first keyframe AU.
+                  # v19.20: no keyframe gating. v19.15-v19.19 held AUs back until a keyframe arrived and every one of those
+                  # builds produced fragments the browser could not use, while v19.16 - whose guardrail had already switched to
+                  # feeding everything - painted at 16.3 s. ffmpeg is fed every AU, exactly as it was when it worked.
+                  if not self.t_fed:
+                      self.t_fed = time.time()
+                      log("fmp4: first AU fed to the remuxer")
                   try:
                       p.stdin.write(data)
                   except Exception:
@@ -2290,6 +2382,9 @@ jobs:
               def _emit(self, frag):
                   if not frag:
                       return
+                  if not self.t_first and self.t_viewer:
+                      self.t_first = time.time()
+                      log("fmp4: first fragment for the viewers %.1fs after the viewer connected" % (self.t_first - self.t_viewer))
                   self.frags += 1
                   self.bytes += len(frag)
                   for c in list(self.clients):
@@ -2598,7 +2693,9 @@ jobs:
                   if not self.authed(parse_qs(urlparse(self.path).query)):
                       return self.send(401, b"unauthorized")
                   if not fmp4.start():
+                      log("fmp4 start failed:", fmp4.err)
                       return self.send(503, ("stream unavailable: " + fmp4.err).encode())
+                  log("fmp4 serving: init=%d bytes frags=%d clients=%d" % (len(fmp4.init), fmp4.frags, len(fmp4.clients)))
                   self.send_response(200)
                   self.send_header("Content-Type", "video/mp4")
                   self.send_header("Cache-Control", "no-store")
@@ -2606,8 +2703,13 @@ jobs:
                   self.send_header("Connection", "close")
                   self.end_headers()
                   self.close_connection = True
+                  fmp4.t_viewer = time.time()
                   c = fmp4.add()
                   log("fmp4 viewer connected, clients=%d" % len(fmp4.clients))
+                  try:
+                      hub.want_key()   # v19.15: restart the source at once so a keyframe exists for this viewer
+                  except Exception:
+                      pass
                   try:
                       while True:
                           try:
@@ -2675,6 +2777,8 @@ jobs:
                           return self.send(200, open("/tmp/jsmpeg.min.js", "rb").read(), "application/javascript", {"Cache-Control": "max-age=86400"})
                       except Exception:
                           return self.send(404, b"jsmpeg missing")
+                  if u.path in ("/stream.codec", "/stream.mp4"):
+                      log("http %s auth=%s ua=%s" % (u.path, self.authed(qs), self.headers.get("User-Agent", "")[:70]))
                   if u.path == "/stream.codec":
                       return self.send(200, json.dumps({"mime": fmp4.codec_mime()}).encode())
                   if u.path == "/stream.mp4":
@@ -2856,6 +2960,7 @@ jobs:
           // Nothing secret stays in the address bar, the query string or sessionStorage.
           let T='';
           const forcedMode=new URLSearchParams(location.search).get('mode');
+          const WC_MODE=/[?&]wc=1/.test(location.search);   // v19.21: direct WebCodecs viewer, off by default
           {const m=/[#&]t=([^&]*)/.exec(location.hash);if(m){try{T=decodeURIComponent(m[1]);}catch(e){T=m[1];}}
            const lq=new URLSearchParams(location.search).get('t');if(lq)T=T||lq;}
           try{history.replaceState(null,'',location.pathname);}catch(e){}
@@ -2885,8 +2990,9 @@ jobs:
             let t='';
             if(showStats){
               if(mode==='h264'&&vid&&vid.dataset.on==='1'){
+                if(vid.readyState>=2&&decErr.indexOf('no video')===0)decErr='';   // v19.17: a recovered stream drops the stale text
                 let buf=0;try{const b=vid.buffered;if(b.length)buf=Math.max(0,b.end(b.length-1)-vid.currentTime);}catch(e){}
-                t='H.264 video | rs'+vid.readyState+' t'+(vid.currentTime||0).toFixed(1)+'s buf'+buf.toFixed(1)+'s q'+vAppQ.length+' | '+(vid.videoWidth||0)+'x'+(vid.videoHeight||0)+' | '+(vMime.replace('video/mp4; codecs=','')||'-');
+                t='H.264 video | rs'+vid.readyState+' t'+(vid.currentTime||0).toFixed(1)+'s buf'+buf.toFixed(1)+'s q'+vAppQ.length+' | '+(vid.videoWidth||0)+'x'+(vid.videoHeight||0)+' | '+(vMime.replace('video/mp4; codecs=','')||'-')+' | stage '+vStage+' cpt '+vCpt;
                 if(tFirstMs!=null)t+=' | 1st '+tFirstMs+'ms';
                 if(decErr)t+=' err '+decErr;
                 if(!gotFrame&&vid.readyState<2)t+='\n'+(reconnInfo||'waiting for the video stream...');
@@ -3035,6 +3141,10 @@ jobs:
           // does the work (the same one the app uses). WebCodecs stays below as startH264WebCodecs for debugging only.
           let vidTimer=null,ms=null,sb=null,vAbort=null,vMime='',vTried=0,vAppending=false;
           let vInitParts=[],vInit=null,vInitDone=false,vInitSent=false,vFrag=[],vAppQ=[],vBoxBuf=new Uint8Array(0),vCur=null;
+          // v19.13: say exactly how far the video path got, and give up on video instead of retrying forever with a black screen
+          let vStage='init',vCpt='-',vWatch=null,vProg=false;
+          const FB=/[?&]fb=1/.test(location.search);   // image fallback only when explicitly asked for
+          const MSE_MODE=/[?&]mse=1/.test(location.search);   // v19.14: MediaSource path kept for debugging only
           const VCODECS=['video/mp4; codecs="avc1.42E01E"','video/mp4; codecs="avc1.42E01F"','video/mp4; codecs="avc1.4D401F"','video/mp4; codecs="avc1.64001F"','video/mp4; codecs="avc1.640028"'];
           function vcat(list){let n=0;for(const a of list)n+=a.length;const o=new Uint8Array(n);let k=0;for(const a of list){o.set(a,k);k+=a.length;}return o;}
           function startH264(){
@@ -3046,23 +3156,85 @@ jobs:
             vid.dataset.on='1';
             vid.onloadeddata=()=>{if(tFirstMs==null)tFirstMs=Math.round(performance.now()-tStart);};
             vid.onerror=()=>{const e=vid.error;decErr='video error '+((e&&e.code)||'?')+((e&&e.message)?(' '+e.message):'');};
-            if(!('MediaSource' in window)){decErr='no MediaSource';return fallback('MediaSource not available in this WebView');}
-            fetch('/stream.codec?x='+Date.now()).then(r=>r.json()).then(j=>{vMime=(j&&j.mime)||VCODECS[0];openMSE();}).catch(()=>{vMime=VCODECS[0];openMSE();});
+            vStage='init';vProg=false;clearTimeout(vWatch);
+            try{const t=document.createElement('video');vCpt=(t.canPlayType('video/mp4; codecs="avc1.42E01E"')||'none');}catch(e){vCpt='err';}
+            // v19.14: the plain <video> element pointed at /stream.mp4 is the primary path - one request, no MSE, no codec probe.
+            // It is the path that actually painted the emulator screen on the runner. MSE only runs with ?mse=1.
+            if(MSE_MODE){
+              if(!('MediaSource' in window)){vStage='no-ms';imgFallback('no MediaSource');}
+              else{
+                fetch('/stream.codec?x='+Date.now()).then(r=>r.json()).then(j=>{vMime=(j&&j.mime)||VCODECS[0];vStage='codec';openMSE();}).catch(()=>{vMime=VCODECS[0];vStage='codec';openMSE();});
+                vWatch=setTimeout(()=>{if(vStage==='init'||vStage==='codec'||vStage==='ms')progressive('MediaSource never opened');},10000);
+              }
+            }else{
+              startVideoSrc('primary');
+            }
             clearInterval(vidTimer);vidTimer=setInterval(vidTick,1000);
             status();
           }
           function openMSE(){
-            try{ms=new MediaSource();}catch(e){decErr='ms '+e;return fallback('MediaSource failed');}
-            try{vid.src=URL.createObjectURL(ms);}catch(e){decErr='src '+e;return fallback('video src failed');}
+            vStage='ms';
+            try{ms=new MediaSource();}catch(e){decErr='ms '+e;vStage='ms-fail';return progressive('MediaSource failed');}
+            try{vid.src=URL.createObjectURL(ms);}catch(e){decErr='src '+e;vStage='src-fail';return progressive('video src failed');}
             ms.addEventListener('sourceopen',()=>{
+              vStage='open';clearTimeout(vWatch);
               if(!MediaSource.isTypeSupported(vMime))vMime=VCODECS[vTried]||VCODECS[0];
               try{sb=ms.addSourceBuffer(vMime);}catch(e){decErr='sb '+e;return tryNextCodec();}
               sb.mode='segments';
-              sb.addEventListener('updateend',()=>{vAppending=false;if(tFirstMs==null&&vid.currentTime>0)tFirstMs=Math.round(performance.now()-tStart);appendNext();});
+              sb.addEventListener('updateend',()=>{vAppending=false;if(vStage!=='append')vStage='append';if(tFirstMs==null&&vid.currentTime>0){tFirstMs=Math.round(performance.now()-tStart);vStage='play';}appendNext();});
               sb.addEventListener('error',()=>{decErr='sourcebuffer error';tryNextCodec();});
               vid.play().catch(()=>{});
-              fetchStream();
+              vStage='fetch';fetchStream();
+              vWatch=setTimeout(()=>{if(vStage==='fetch'||vStage==='open')progressive('the server sent no video data');},8000);
             },{once:true});
+          }
+          // v19.13: second attempt without MediaSource - a plain <video> pointed at the same fragmented MP4.
+          function progressive(why){
+            if(vProg){imgFallback(why);return;}
+            setInfo('video: '+why+', trying a plain <video> element');
+            try{stopStreamOnly();}catch(e){}
+            startVideoSrc(why);
+          }
+          function startVideoSrc(why){
+            vProg=true;vStage='src';clearTimeout(vWatch);
+            // v19.19: one viewer per page. A retry used to leave the previous /stream.mp4 request open, so the server saw
+            // several viewers (and restarted the encoder for each). Drop the old source and stop it before asking again.
+            try{vid.pause();vid.removeAttribute('src');vid.load();}catch(e){}
+            try{
+              vid.dataset.on='1';
+              vid.onloadeddata=()=>{if(tFirstMs==null)tFirstMs=Math.round(performance.now()-tStart);vStage='src-play';};
+              vid.onerror=()=>{const e=vid.error;decErr='video error '+((e&&e.code)||'?');};
+              vid.src='/stream.mp4?_='+Date.now();
+              vid.play().catch(()=>{});
+            }catch(e){decErr='src '+e;return imgFallback('plain <video> failed: '+e);}
+            status();
+            // v19.15: only a stream that produced no data at all is a failure; slow data is not, and a recovered stream must
+            // not keep the old "no video" text in the status line.
+            vWatch=setTimeout(()=>{
+              let n=0;try{n=vid.buffered.length;}catch(e){}
+              if(vid.readyState>=2||n>0)return;                                  // v19.17: data arrived, nothing to report
+              if(FB)imgFallback('no video data from the element (readyState '+vid.readyState+', canPlayType '+vCpt+')');
+              else{setInfo('video: no data yet, still waiting');}
+            },8000);
+          }
+          function stopStreamOnly(){
+            clearInterval(vidTimer);
+            try{vid.pause();vid.removeAttribute('src');vid.load();}catch(e){}   // v19.19: close the open /stream.mp4 request
+            try{if(vAbort)vAbort.abort();}catch(e){}
+            vAbort=null;sb=null;
+            try{if(ms&&ms.readyState==='open')ms.endOfStream();}catch(e){}
+            ms=null;vAppQ=[];vBoxBuf=new Uint8Array(0);vInitParts=[];vInit=null;vInitDone=false;vInitSent=false;vFrag=[];vAppending=false;vTried=0;
+          }
+          // v19.13: last resort - show the screen with the image path, which needs no video decoder at all.
+          function imgFallback(why){
+            clearTimeout(vWatch);clearInterval(vidTimer);
+            console.log('video path gave up:',why);
+            // v19.13: image modes are OFF unless the URL asks for them (?fb=1). Video or nothing.
+            if(!FB){setInfo('video unavailable: '+why);decErr=decErr||('no video: '+why);return status();}
+            setInfo('video unavailable: '+why+' - showing the image stream instead');
+            stopH264();
+            startLive('jpg');
+            setTimeout(()=>{if(mode==='live'&&!liveGot){setInfo('image stream also empty - switching to plain image frames');startPoll();}},9000);
           }
           function tryNextCodec(){
             vTried++;
@@ -3137,8 +3309,138 @@ jobs:
                 if(b.start(0)<vid.currentTime-3&&sb&&!sb.updating)trimBuffer();
               }
             }catch(e){}
+            if(vid.readyState>=2){clearTimeout(vWatch);if(decErr.indexOf('no video')===0)decErr='';}   // v19.15: playback recovered, drop the stale text
             if(vid.readyState<2&&performance.now()-tStart>12000)return fallback('video stalled');
             status();
+          }
+
+          // ---------------------------------------------------------------- v19.21: direct WebCodecs viewer
+          // Self-contained on purpose: the hub's H.264 over the existing WebSocket, Annex-B parsed here, SPS/PPS taken in-band,
+          // VideoDecoder fed timestamped chunks, drawn straight to the canvas. No ffmpeg, no remux, no fragment policy.
+          let wcWs=null,wcDec=null,wcSps=null,wcPps=null,wcDrawn=0,wcOut=0,wcFirst=null,wcT0=0,wcErr='',wcTs=0,wcTimer=null,wcKey=false;
+          let wcErrs=0,wcNal='',wcPing=null;   // v19.22: error count and the NAL types of the chunk that threw
+          function wcReset(why){
+            // v19.21: after a source restart the decoder must be rebuilt - feeding deltas across the discontinuity is exactly
+            // the "Decoding error" that stopped the first measurement.
+            // v19.23: and the rebuild needs the NEW stream's SPS/PPS, so drop the cached ones too.
+            wcKey=false;wcTs=0;wcSps=null;wcPps=null;
+            try{if(wcDec)wcDec.close();}catch(e){}
+            wcDec=null;
+            if(why)wcErr=why;
+          }
+          function wcStop(){
+            clearInterval(wcTimer);wcTimer=null;clearInterval(wcPing);wcPing=null;
+            try{if(wcWs)wcWs.close();}catch(e){}wcWs=null;
+            try{if(wcDec)wcDec.close();}catch(e){}wcDec=null;
+          }
+          function wcStatus(){
+            const el2=performance.now()-wcT0;
+            const txt='WebCodecs | first '+(wcFirst==null?'-':wcFirst+'ms')+' | drawn '+wcDrawn+' | chunks '+wcOut+' | errs '+wcErrs+' | '+(el2>1000?(wcDrawn/(el2/1000)).toFixed(1):'0')+' fps'+(wcErr?' | last err '+wcErr:'');
+            // v19.21: own the overlay - the page's own status() repaints its element every second and would hide these numbers
+            let box=document.getElementById('wcstat');
+            if(!box){
+              box=document.createElement('div');box.id='wcstat';
+              box.style.cssText='position:absolute;left:0;top:0;z-index:9;font:12px monospace;color:#0f0;background:rgba(0,0,0,.55);padding:2px 4px;white-space:pre-wrap;max-width:100%';
+              const scr=document.getElementById('scr')||document.body;scr.appendChild(box);
+            }
+            box.textContent=txt;
+            const el=document.getElementById('st');if(el)el.textContent=txt;
+          }
+          function wcAvcC(sps,pps){
+            // v19.23: Chrome wants an avcC description for avc-formatted H.264. Build it from the stream's own SPS/PPS.
+            const n=sps.length+pps.length+11, out=new Uint8Array(n);
+            let o=0;
+            out[o++]=1;out[o++]=sps[1];out[o++]=sps[2];out[o++]=sps[3];out[o++]=0xff;out[o++]=0xe1;
+            out[o++]=(sps.length>>8)&0xff;out[o++]=sps.length&0xff;out.set(sps,o);o+=sps.length;
+            out[o++]=1;out[o++]=(pps.length>>8)&0xff;out[o++]=pps.length&0xff;out.set(pps,o);
+            return out;
+          }
+          function wcStart(){
+            wcStop();
+            wcDrawn=0;wcOut=0;wcFirst=null;wcErr='';wcT0=performance.now();wcTs=0;wcSps=null;wcPps=null;wcErrs=0;wcNal='';
+            mode='wc';
+            const v=document.getElementById('vid'),im=document.getElementById('img'),c2=document.getElementById('cv2');
+            if(v)v.style.display='none';if(im)im.style.display='none';if(c2)c2.style.display='none';
+            cv.style.display='';
+            const proto=location.protocol==='https:'?'wss:':'ws:';
+            wcWs=new WebSocket(proto+'//'+location.host+'/ws?wc=1');   // v19.24: tell the hub this viewer wants no cached GOP
+            wcWs.binaryType='arraybuffer';
+            // v19.22: ask for an IDR the moment we connect instead of waiting for the encoder's next 1 s keyframe,
+            // and keep pinging so the hub keeps this socket warm.
+            wcWs.onopen=()=>{
+              // v19.26: no key asks. Every ask made the server restart the encoder, which is the wait it was meant to skip.
+              clearInterval(wcPing);
+              wcPing=setInterval(()=>{if(wcWs&&wcWs.readyState===1){try{wcWs.send(JSON.stringify({t:'ping',ts:Date.now()}));}catch(e){}}},4000);
+            };
+            wcWs.onmessage=ev=>{
+              if(typeof ev.data==='string'){
+                try{const m=JSON.parse(ev.data);if(m&&m.t==='restart')wcReset('');}catch(e){}
+                return;                                                  // hello/stats/restart: this path needs none of it
+              }
+              const buf=new Uint8Array(ev.data);
+              if(buf.length<2)return;
+              const keyFlag=buf[0]===1;
+              const d=buf.subarray(5);      // v19.30: flag byte + 4-byte big-endian sequence number, then Annex-B
+
+              // split the access unit into NALs (4- or 3-byte start codes) and keep SPS/PPS for the codec string
+              let i=0;const nals=[];
+              while(i+3<d.length){
+                if(d[i]===0&&d[i+1]===0&&(d[i+2]===1||(d[i+2]===0&&i+3<d.length&&d[i+3]===1))){
+                  const sc=d[i+2]===1?3:4,s0=i+sc;let j=s0;
+                  while(j+3<d.length&&!(d[j]===0&&d[j+1]===0&&(d[j+2]===1||(d[j+2]===0&&j+3<d.length&&d[j+3]===1))))j++;
+                  nals.push(d.subarray(s0,j+3<d.length?j:d.length));
+                  i=j;
+                } else i++;
+              }
+              for(const n of nals){const t=n[0]&0x1f;if(t===7)wcSps=n;else if(t===8)wcPps=n;}
+              // v19.22: an access unit is a key only when it really carries an IDR (NAL type 5). Trusting the flag byte alone
+              // fed a non-IDR AU to a fresh decoder, which threw "a key frame is required" and cost the first second.
+              const key=nals.some(n=>(n[0]&0x1f)===5);
+              wcNal=nals.map(n=>(n[0]&0x1f)).join(',')+(keyFlag?'/f1':'/f0');
+              if(!wcDec&&wcSps&&wcPps){
+                const hex=b=>b.toString(16).padStart(2,'0');
+                const codec='avc1.'+hex(wcSps[1])+hex(wcSps[2])+hex(wcSps[3]);
+                const desc=wcAvcC(wcSps,wcPps);
+                try{
+                  wcDec=new VideoDecoder({
+                    output:f=>{
+                      wcDrawn++;
+                      if(wcFirst==null)wcFirst=Math.round(performance.now()-wcT0);
+                      try{
+                        if(cv.width!==f.displayWidth||cv.height!==f.displayHeight){cv.width=f.displayWidth;cv.height=f.displayHeight;}
+                        ctx.drawImage(f,0,0,cv.width,cv.height);
+                      }catch(e){wcErr='draw '+e;}
+                      f.close();
+                    },
+                    error:e=>{wcErrs++;wcReset('nals['+wcNal+'] '+String(e&&e.message||e).slice(0,70));}
+                  });
+                  // no description: the decoder takes Annex-B with SPS/PPS in band, which is what the hub sends
+                  wcDec.configure({codec:codec,description:desc,optimizeForLatency:true,avc:{format:'avc'}});   // v19.23: avcC description, avc framing
+                }catch(e){wcErr='cfg '+e;return;}
+              }
+              if(!wcDec||wcDec.state!=='configured')return;
+              if(!key&&!wcKey)return;                                    // never start a rebuilt decoder on a delta frame
+              if(key)wcKey=true;
+              wcOut++;
+              wcTs+=33333;                       // monotonic timeline; only ordering matters for a live view
+              // v19.23: avc framing - 4-byte length prefix per NAL, SPS/PPS/AUD dropped (they live in the description)
+              let sz=0;const keep=[];
+              // v19.30: only VCL slices go in the sample (SPS/PPS live in the avcC description); AUD, SEI and filler are dropped
+              for(const n of nals){const t=n[0]&0x1f;if(t!==1&&t!==5)continue;keep.push(n);sz+=4+n.length;}
+              if(!sz)return;
+              const smp=new Uint8Array(sz);let off=0;
+              for(const n of keep){smp[off++]=(n.length>>>24)&255;smp[off++]=(n.length>>>16)&255;smp[off++]=(n.length>>>8)&255;smp[off++]=n.length&255;smp.set(n,off);off+=n.length;}
+              try{wcDec.decode(new EncodedVideoChunk({type:key?'key':'delta',timestamp:wcTs,data:smp}));}
+              catch(e){wcErrs++;wcErr='nals['+wcNal+'] '+e;}
+            };
+            wcWs.onclose=()=>{if(mode==='wc')wcErr=wcErr||'socket closed';};
+            wcTimer=setInterval(wcStatus,500);
+            wcStatus();
+            // v19.23: deterministic restart test from inside the page (?wcrst=1): change level down and back up 30 s in.
+            if(/[?&]wcrst=1/.test(location.search)){
+              setTimeout(()=>{try{if(wcWs&&wcWs.readyState===1)wcWs.send(JSON.stringify({t:'preset',v:'min'}));}catch(e){}},30000);
+              setTimeout(()=>{try{if(wcWs&&wcWs.readyState===1)wcWs.send(JSON.stringify({t:'preset',v:'med'}));}catch(e){}},38000);
+            }
           }
           function startH264WebCodecs(){
             tStart=performance.now();tFirstMs=null;decErr='';sameRun=0;lastHash=0;lastLuma=null;outN=0;lastChunk='';lastDraw=0;
@@ -3470,6 +3772,7 @@ jobs:
             let pm='h264';try{pm=localStorage.getItem('cp_mode')||pm;}catch(e){}
             if(!MODES.some(m=>m[0]===pm))pm='h264';
             if(forced&&MODES.some(m=>m[0]===forced))pm=forced;
+            if(WC_MODE){wcStart();return;}                 // v19.21: measured path, never the default
             startMode(pm);setTimeout(()=>autoSpeed(false),4000);});
           </script></body></html>
           PAGEHTML
