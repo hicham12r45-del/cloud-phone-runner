@@ -4740,7 +4740,7 @@ jobs:
           "$QI" resize "$OV" "$T" || { echo "grow failed: qemu-img resize of the data disk refused"; return 1; }
           echo "data disk device grown to ${T} (Android resizes /data at boot)"
           return 0
-        }
+          }
           grow_data || rfail "The saved phone could not be grown to this phone's data size (step: ${GROW_ERR:-unknown}). The saved copy was not touched."
             if [ -f "$AVDDIR/encryptionkey.img" ] || [ -f "$AVDDIR/encryptionkey.img.qcow2" ]; then
               flatten_one "$AVDDIR/encryptionkey.img" raw || rfail "The saved phone could not be prepared (encryption key disk). The saved copy was not touched."
