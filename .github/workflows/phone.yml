@@ -4729,16 +4729,21 @@ jobs:
             if [ "${CUR:-0}" -ge "$WANT" ]; then echo "data disk already ${CUR} bytes, nothing to grow"; return 0; fi
             stage "growing the data disk from ${CUR} bytes to ${T}"
             rm -f "$B.qcow2"
-            "$QI" convert -O raw "$B" "$B.raw" || { echo "could not flatten the data image for growing"; return 1; }
-            truncate -s "$T" "$B.raw" || { echo "could not truncate the data image"; return 1; }
-            e2fsck -f -y "$B.raw" >/dev/null 2>&1 || echo "e2fsck reported problems, continuing to resize2fs"
-            resize2fs "$B.raw" || { echo "resize2fs failed"; return 1; }
+            GROW_ERR=convert
+            "$QI" convert -O raw "$B" "$B.raw" || { echo "grow failed: qemu-img convert to raw"; return 1; }
+            GROW_ERR=truncate
+            truncate -s "$T" "$B.raw" || { echo "grow failed: truncate to $T"; return 1; }
+            GROW_ERR=e2fsck
+            if ! e2fsck -f -y "$B.raw" > /tmp/grow_e2fsck.log 2>&1; then echo "grow note: e2fsck non-zero, tail: $(tail -2 /tmp/grow_e2fsck.log | tr '\n' ' ')"; fi
+            GROW_ERR=resize2fs
+            if ! resize2fs "$B.raw" > /tmp/grow_resize.log 2>&1; then echo "grow failed: resize2fs said: $(tail -3 /tmp/grow_resize.log | tr '\n' ' ')"; return 1; fi
+            GROW_ERR=overlay
             mv -f "$B.raw" "$B"
-            "$QI" create -f qcow2 -b "$B" -F raw "$B.qcow2" >/dev/null 2>&1 || { echo "could not create a fresh overlay on the grown image"; return 1; }
+            "$QI" create -f qcow2 -b "$B" -F raw "$B.qcow2" >/dev/null 2>&1 || { echo "grow failed: could not create the overlay on the grown image"; return 1; }
             echo "data disk grown to $(stat -c %s "$B") bytes"
             return 0
           }
-          grow_data || rfail "The saved phone could not be grown to this phone's data size. The saved copy was not touched."
+          grow_data || rfail "The saved phone could not be grown to this phone's data size (step: ${GROW_ERR:-unknown}). The saved copy was not touched."
             if [ -f "$AVDDIR/encryptionkey.img" ] || [ -f "$AVDDIR/encryptionkey.img.qcow2" ]; then
               flatten_one "$AVDDIR/encryptionkey.img" raw || rfail "The saved phone could not be prepared (encryption key disk). The saved copy was not touched."
             fi
