@@ -4736,7 +4736,35 @@ jobs:
             GROW_ERR=e2fsck
             if ! e2fsck -f -y "$B.raw" > /tmp/grow_e2fsck.log 2>&1; then echo "grow note: e2fsck non-zero, tail: $(tail -2 /tmp/grow_e2fsck.log | tr '\n' ' ')"; fi
             GROW_ERR=resize2fs
-            if ! resize2fs "$B.raw" > /tmp/grow_resize.log 2>&1; then echo "grow failed: resize2fs said: $(tail -3 /tmp/grow_resize.log | tr '\n' ' ')"; return 1; fi
+            { file "$B.raw"; sfdisk -d "$B.raw" 2>&1 | head -5; } > /tmp/grow_info.log 2>&1
+            if ! resize2fs "$B.raw" > /tmp/grow_resize.log 2>&1; then
+              echo "grow note: plain resize2fs refused: $(tail -2 /tmp/grow_resize.log | tr '\n' ' ')"
+              echo "grow note: image layout: $(tr '\n' ' ' < /tmp/grow_info.log | head -c 300)"
+              # v19.35: the image may carry a partition table; grow the last partition and resize its filesystem through a loop device
+              PART=$(parted -s "$B.raw" unit s print 2>/dev/null | awk '/^ *[0-9]+ /{n=$1; st=$2} END{if(n) print n" "st}')
+              PN=$(printf '%s' "$PART" | awk '{print $1}')
+              if [ -n "$PN" ]; then
+                GROW_ERR=partition
+                echo "grow note: extending partition $PN"
+                echo ", +" | sfdisk -N "$PN" --force "$B.raw" >/tmp/grow_sfdisk.log 2>&1 || { echo "grow failed: sfdisk could not extend partition $PN"; return 1; }
+                LOOP=$(losetup -fP --show "$B.raw" 2>/dev/null)
+                if [ -n "$LOOP" ]; then
+                  GROW_ERR=loop_resize
+                  e2fsck -f -y "${LOOP}p$PN" >/tmp/grow_e2fsck2.log 2>&1 || true
+                  if ! resize2fs "${LOOP}p$PN" >/tmp/grow_resize2.log 2>&1; then
+                    echo "grow failed: resize2fs on the partition said: $(tail -2 /tmp/grow_resize2.log | tr '\n' ' ')"
+                    losetup -d "$LOOP" 2>/dev/null
+                    return 1
+                  fi
+                  losetup -d "$LOOP" 2>/dev/null
+                else
+                  echo "grow failed: could not attach a loop device"; return 1
+                fi
+              else
+                echo "grow failed: no partition table found and plain resize2fs refused"
+                return 1
+              fi
+            fi
             GROW_ERR=overlay
             mv -f "$B.raw" "$B"
             "$QI" create -f qcow2 -b "$B" -F raw "$B.qcow2" >/dev/null 2>&1 || { echo "grow failed: could not create the overlay on the grown image"; return 1; }
