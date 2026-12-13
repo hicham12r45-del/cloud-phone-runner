@@ -4714,12 +4714,18 @@ jobs:
           grow_data() {
             local B="$AVDDIR/userdata-qemu.img" T WANT CUR
             T="${TARGET_DATA:-}"
-            [ -n "$T" ] || T=$(awk -F= '/^disk.dataPartition.size/{print $2}' "$AVDDIR/config.ini" 2>/dev/null | tr -d '\r')
-            [ -n "$T" ] || { echo "no target data size, leaving the image as it is"; return 0; }
+            if [ -z "$T" ]; then
+              # v19.33: the AVD config can carry the key twice (the action appends its own line) and with spaces around the
+              # '=', so take the LAST value and strip all spaces; otherwise a 12G phone silently stays 6G.
+              T=$(awk -F= '/^[[:space:]]*disk.dataPartition.size[[:space:]]*=/{v=$2} END{gsub(/[[:space:]]/,"",v); print v}' "$AVDDIR/config.ini" 2>/dev/null)
+            fi
+            T=$(printf '%s' "$T" | tr -d '[:space:]')
+            [ -n "$T" ] || T=12G
             WANT=$(numfmt --from=iec "$T" 2>/dev/null || echo 0)
-            [ "$WANT" -gt 0 ] || { echo "could not read target size '$T'"; return 0; }
+            [ "$WANT" -gt 0 ] || { echo "could not read target size '$T', leaving the image as it is"; return 0; }
             [ -f "$B" ] || return 0
             CUR=$("$QI" info --output=json "$B" 2>/dev/null | python3 -c 'import json,sys;print(json.load(sys.stdin).get("virtual-size",0))' 2>/dev/null || echo 0)
+            echo "grow check: image ${CUR:-0} bytes, target ${WANT} bytes (${T})"
             if [ "${CUR:-0}" -ge "$WANT" ]; then echo "data disk already ${CUR} bytes, nothing to grow"; return 0; fi
             stage "growing the data disk from ${CUR} bytes to ${T}"
             rm -f "$B.qcow2"
