@@ -4708,6 +4708,31 @@ jobs:
               return 0
             }
             flatten_one "$AVDDIR/userdata-qemu.img" qcow2 || rfail "The saved phone could not be prepared (data disk). The saved copy was not touched."
+          # v19.32: the saved image keeps the size it was saved at. If this phone's data partition is bigger (disk-size in the
+          # emulator step), grow the image offline here, before the overlay exists: convert to raw, truncate, e2fsck, resize2fs,
+          # then put a fresh overlay on the grown base. The saved copy on GitHub is never modified by this.
+          grow_data() {
+            local B="$AVDDIR/userdata-qemu.img" T WANT CUR
+            T="${TARGET_DATA:-}"
+            [ -n "$T" ] || T=$(awk -F= '/^disk.dataPartition.size/{print $2}' "$AVDDIR/config.ini" 2>/dev/null | tr -d '\r')
+            [ -n "$T" ] || { echo "no target data size, leaving the image as it is"; return 0; }
+            WANT=$(numfmt --from=iec "$T" 2>/dev/null || echo 0)
+            [ "$WANT" -gt 0 ] || { echo "could not read target size '$T'"; return 0; }
+            [ -f "$B" ] || return 0
+            CUR=$("$QI" info --output=json "$B" 2>/dev/null | python3 -c 'import json,sys;print(json.load(sys.stdin).get("virtual-size",0))' 2>/dev/null || echo 0)
+            if [ "${CUR:-0}" -ge "$WANT" ]; then echo "data disk already ${CUR} bytes, nothing to grow"; return 0; fi
+            stage "growing the data disk from ${CUR} bytes to ${T}"
+            rm -f "$B.qcow2"
+            "$QI" convert -O raw "$B" "$B.raw" || { echo "could not flatten the data image for growing"; return 1; }
+            truncate -s "$T" "$B.raw" || { echo "could not truncate the data image"; return 1; }
+            e2fsck -f -y "$B.raw" >/dev/null 2>&1 || echo "e2fsck reported problems, continuing to resize2fs"
+            resize2fs "$B.raw" || { echo "resize2fs failed"; return 1; }
+            mv -f "$B.raw" "$B"
+            "$QI" create -f qcow2 -b "$B" -F raw "$B.qcow2" >/dev/null 2>&1 || { echo "could not create a fresh overlay on the grown image"; return 1; }
+            echo "data disk grown to $(stat -c %s "$B") bytes"
+            return 0
+          }
+          grow_data || rfail "The saved phone could not be grown to this phone's data size. The saved copy was not touched."
             if [ -f "$AVDDIR/encryptionkey.img" ] || [ -f "$AVDDIR/encryptionkey.img.qcow2" ]; then
               flatten_one "$AVDDIR/encryptionkey.img" raw || rfail "The saved phone could not be prepared (encryption key disk). The saved copy was not touched."
             fi
@@ -5246,6 +5271,7 @@ jobs:
           ram-size: ${{ inputs.ram || '3072' }}M
           cores: ${{ inputs.cores || '2' }}
           disable-animations: true
+          disk-size: 12G
           emulator-options: -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect
           script: bash /tmp/run.sh
       - name: Publish failure status
