@@ -3030,6 +3030,7 @@ jobs:
           const cv=document.getElementById('cv'),ctx=cv.getContext('2d'),img=document.getElementById('img'),st=document.getElementById('st'),modeBtn=document.getElementById('mode');
           let mode='h264'; // 'h264' | 'poll'
           let ws=null,dec=null,cfgKey='',nFrames=0,gotFrame=false,decErrors=0,wsFails=0,fpsCount=0,fpsVal=0,srcName='',lastInfo='',timer=null;
+          let reconnAttempt=0,reconnTimer=null,lastFrameAt=0;   // v19.38: the page reconnects by itself
           let liveFmt='jpg',liveGot=false,livePending=null,liveBusy=false,jsp=null,liveInfo={},liveFails=0,rtt=null,liveErr='';
           let pending=null,tsCounter=0,activeEl=cv,totalBytes=0;
           let lastSeq=0,ackedSeq=0,rxBytes=0,rxWin=0,kbps=0,skipToKey=false,dropped=0,srv={level:'',auto:true,qd:null,cap:null},showStats=true,needReset=false;
@@ -3109,7 +3110,7 @@ jobs:
             dec=new VideoDecoder({
               // v19.12: draw the frame right here. requestAnimationFrame never fired in the app's WebView (dec stayed 0 and
               // the canvas kept its markup size while frames were being decoded), so rAF is now only a tick counter.
-              output:f=>{ if(pending)pending.close(); pending=f; fpsCount++; if(!gotFrame){gotFrame=true;wsFails=0;decErrors=0;probeBackoff=8000;h264NoStart=0;reconnTries=0;reconnInfo='';tFirstMs=Math.round(performance.now()-tStart);clearH264Down();} outN++; draw();},
+              output:f=>{ if(pending)pending.close(); pending=f; fpsCount++; lastFrameAt=performance.now(); reconnAttempt=0; if(reconnTimer){clearTimeout(reconnTimer);reconnTimer=null;} if(!gotFrame){gotFrame=true;wsFails=0;decErrors=0;probeBackoff=8000;h264NoStart=0;reconnTries=0;reconnInfo='';tFirstMs=Math.round(performance.now()-tStart);clearH264Down();} outN++; draw();},
               error:e=>{decErrors++;cfgKey='';decErr=String(e&&e.message||e).slice(0,60);console.log('decoder error',e);setInfo('decoder error: '+(e&&e.message||e));window.lastErr=String(e&&e.message||e);if(decErrors>=3&&!gotFrame)fallback('decoder errors');}
             });
             dec.configure({codec,optimizeForLatency:true});
@@ -3310,6 +3311,30 @@ jobs:
             document.getElementById('h264downmsg').textContent='No picture: the H.264 stream is down ('+why+'). Nothing is being shown until it comes back.';
           }
           function clearH264Down(){const el=document.getElementById('h264down');if(el)el.remove();}
+          // v19.38: a dropped socket or a stalled picture is repaired by the page itself, with backoff and a visible
+          // attempt counter. No reload, and no switching into the image mode behind the user's back.
+          function scheduleReconnect(){
+            if(FB||reconnTimer) return;
+            reconnAttempt++;
+            let b=document.getElementById('h264down');
+            if(!b){ h264Down('the video connection dropped'); b=document.getElementById('h264down'); }
+            const m=document.getElementById('h264downmsg');
+            if(m) m.textContent='Reconnecting (attempt '+reconnAttempt+'): the video connection dropped. Nothing to do, it retries by itself.';
+            const wait=Math.min(15000,1000*Math.pow(2,Math.min(reconnAttempt-1,4)));
+            reconnTimer=setTimeout(()=>{
+              reconnTimer=null;
+              try{stopH264();}catch(e){}
+              mode='h264';gotFrame=false;wsFails=0;decErrors=0;
+              try{startH264();}catch(e){}
+            },wait);
+          }
+          setInterval(()=>{
+            if(FB) return;
+            if(mode!=='h264'){ try{startMode('h264');}catch(e){} return; }
+            const dead=!ws||ws.readyState>1;
+            const stalled=lastFrameAt&&(performance.now()-lastFrameAt>4000);
+            if(dead||stalled) scheduleReconnect();
+          },2000);
           function tryNextCodec(){
             vTried++;
             if(vTried>=VCODECS.length){decErr='no supported codec';return fallback('no supported H.264 codec');}
@@ -3668,6 +3693,7 @@ jobs:
             if(MODES.length<2){modeBtn.style.display='none';return;}   // v19.11: one mode, nothing to pick
             const k=curModeKey();const i=MODES.findIndex(m=>m[0]===k);modeBtn.textContent=MODES[i<0?0:i][1]+' \u25BE';}
           function startMode(k){
+            if(k!=='h264'&&!FB)k='h264';   // v19.38: H.264, or the explicit fb=1 image mode, nothing else
             stopH264();stopPoll();wsFails=0;decErrors=0;liveFails=0;
             try{localStorage.setItem('cp_mode',k);}catch(e){}
             if(k==='live')startLive('jpg');else if(k==='mpeg')startLive('mpeg');else if(k==='h264')startH264();else startPoll();
