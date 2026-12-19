@@ -49,7 +49,7 @@ on:
           - "pixel_tablet"
       ram:
         description: "RAM in MB"
-        default: "3072"
+        default: "4096"
       cores:
         description: "CPU cores"
         default: "2"
