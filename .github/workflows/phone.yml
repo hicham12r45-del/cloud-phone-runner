@@ -111,7 +111,13 @@ jobs:
           # v19.6: qemu's own log and memory/disk state, so an emulator crash is diagnosable from the app
           if [ -f /tmp/emulator2.log ]; then tail -n 40 /tmp/emulator2.log > emulator.log; git add emulator.log; fi
           CN=0; for cf in /tmp/emulator2-crash*.log; do [ -f "$cf" ] || continue; CN=$((CN+1)); tail -n 40 "$cf" > "emulator-crash$CN.log"; git add "emulator-crash$CN.log"; done
-          { free -m; echo; df -h; } > sysinfo.txt 2>&1; git add sysinfo.txt
+          { free -m; echo; df -h; echo; echo "cpus: $(nproc)"; echo "load: $(cat /proc/loadavg)"; echo; top -bn1 | head -12; echo; echo "emulator:"; pgrep -af qemu-system | head -3; } > sysinfo.txt 2>&1; git add sysinfo.txt
+           # v19.37: crash evidence, so "the app crashed" or "the guest died" is provable instead of guessed
+           if adb devices 2>/dev/null | grep -q "device$"; then
+             adb logcat -b crash -d -v threadtime 2>/dev/null | tail -n 200 > logcat-crash.log; git add logcat-crash.log
+             adb shell dumpsys activity lastanr 2>/dev/null | head -c 20000 > lastanr.txt; git add lastanr.txt
+             if [ "$STATE" != "ready" ]; then adb logcat -d -v threadtime -t 400 2>/dev/null | tail -n 400 > logcat-tail.log; git add logcat-tail.log; fi
+           fi
           # remove the phone password (raw and URL-encoded) from every text file before it is pushed to the public branch
           python3 - <<'SCRUB'
           import os, glob, urllib.parse
@@ -134,7 +140,7 @@ jobs:
                       open(f, "w").write(n)
           SCRUB
           git add -A
-          git -c user.name=bot -c user.email=bot@users.noreply.github.com commit -q -m "status $STATE"
+          git -c user.name=bot -c user.email=bot@users.noreply.github.com commit -q -m "status $STATE run $RUN_ID"
           git push -q -f "https://x-access-token:${GH_PUSH_TOKEN}@github.com/${REPO}.git" phone-status
           PUB
           cat > /tmp/phone_server.py <<'PYSRV'
@@ -189,13 +195,39 @@ jobs:
 
 
           def log(*a):
-              print(time.strftime("%H:%M:%S"), *a, flush=True)
+              print(time.strftime("%Y-%m-%d %H:%M:%S"), *a, flush=True)   # v19.37: date too, so a log cannot be mistaken for another run's
 
 
           # ---------------------------------------------------------------- adb helpers
           def adb(*args, timeout=15, binary=False):
               p = subprocess.run([ADB, *args], capture_output=True, timeout=timeout)
               return p.stdout if binary else p.stdout.decode("utf-8", "replace")
+
+
+          def device_present():
+              """v19.37: is the emulator answering at all? A device that vanished is not an encoder failure."""
+              try:
+                  out = subprocess.run([ADB, "devices"], capture_output=True, timeout=10).stdout.decode("utf-8", "replace")
+              except Exception:
+                  return False
+              for line in out.splitlines()[1:]:
+                  parts = line.split()
+                  if len(parts) >= 2 and parts[1] == "device":
+                      return True
+              return False
+
+
+          def wait_for_device(limit=180):
+              """v19.37: wait for the device to come back, logging why and when. One restart, not a tight loop."""
+              t0 = time.time()
+              log("device is gone, waiting for it to answer (limit %ds)" % limit)
+              while time.time() - t0 < limit:
+                  if device_present():
+                      log("device is back after %.0fs, restarting the video source once" % (time.time() - t0))
+                      return True
+                  time.sleep(2)
+              log("device did not come back within %ds" % limit)
+              return False
 
 
           def sh_quote(s):
@@ -600,6 +632,17 @@ jobs:
               sr = {"delay": 2}          # v19.9: backoff between whole-source retries, reset as soon as a source works
               while True:
                   did = False
+                  # v19.37: if the emulator itself is gone, waiting on it is the only useful thing to do. Restarting the
+                  # encoder three times in one second against a missing device is what produced the rc=1 storm.
+                  if not device_present():
+                      hub.err = "device lost"
+                      hub.source = "none"
+                      if wait_for_device():
+                          bad = {}
+                          sr["delay"] = 2
+                      else:
+                          time.sleep(5)
+                      continue
                   for name in prefs:
                       # v19.9: three failures do not ban a source for the rest of the session - after a quiet minute it
                       # gets another chance, so one transient encoder hiccup cannot park the phone on the picture fallback.
@@ -633,6 +676,15 @@ jobs:
                               cfg["variant"] = 2           # v15.2: then try the other software encoder
                           log(name, "ended quickly, failures:", bad[name])
                       except Exception as e:
+                          # v19.37: a lost device is not an encoder failure - do not burn the source's three tries on it
+                          if not device_present():
+                              hub.err = "device lost: %s" % str(e)[:100]
+                              hub.source = "none"
+                              log(name, "stopped, the device is not answering:", str(e)[:150])
+                              if wait_for_device():
+                                  bad = {}
+                                  sr["delay"] = 2
+                              continue
                           bad[name] = bad.get(name, 0) + 1
                           last_fail[name] = time.time()
                           hub.err = "%s: %s" % (name, str(e)[:150])
@@ -2882,7 +2934,7 @@ jobs:
           if __name__ == "__main__":
               if not TOKEN:
                   log("WARNING: PHONE_TOKEN not set, no auth")
-              log("phone_server v16.0 starting, port", PORT, "source pref", SOURCE_PREF)
+              log("phone_server v19.37 starting, port", PORT, "source pref", SOURCE_PREF)
               refresh_size()
               log("screen size", dev)
               threading.Thread(target=source_loop, daemon=True).start()
@@ -3001,7 +3053,8 @@ jobs:
                 if(srv.level)t+=' | '+(srv.auto?'auto:':'')+srv.level;
                 t+=' | data '+(totalBytes/1048576).toFixed(1)+' MB';
               }else if(mode==='h264'){
-                t='H.264 '+fpsVal+' fps | '+kbps+' kbps | '+cv.width+'x'+cv.height;
+                // v19.37: say which source is feeding the picture, so High is never read while something else runs
+                t='H.264'+(srcName?' ('+srcName+')':'')+' '+fpsVal+' fps | '+kbps+' kbps | '+cv.width+'x'+cv.height;
                 t+=' | dec '+drawn+'/'+outN+' '+((dec&&dec.state)||'none')+(tFirstMs!=null?' 1st '+tFirstMs+'ms':'');
                 if(dec)t+=' q'+dec.decodeQueueSize;
                 if(lastChunk)t+=' ch '+lastChunk;
@@ -3056,7 +3109,7 @@ jobs:
             dec=new VideoDecoder({
               // v19.12: draw the frame right here. requestAnimationFrame never fired in the app's WebView (dec stayed 0 and
               // the canvas kept its markup size while frames were being decoded), so rAF is now only a tick counter.
-              output:f=>{ if(pending)pending.close(); pending=f; fpsCount++; if(!gotFrame){gotFrame=true;wsFails=0;decErrors=0;probeBackoff=8000;h264NoStart=0;reconnTries=0;reconnInfo='';tFirstMs=Math.round(performance.now()-tStart);} outN++; draw();},
+              output:f=>{ if(pending)pending.close(); pending=f; fpsCount++; if(!gotFrame){gotFrame=true;wsFails=0;decErrors=0;probeBackoff=8000;h264NoStart=0;reconnTries=0;reconnInfo='';tFirstMs=Math.round(performance.now()-tStart);clearH264Down();} outN++; draw();},
               error:e=>{decErrors++;cfgKey='';decErr=String(e&&e.message||e).slice(0,60);console.log('decoder error',e);setInfo('decoder error: '+(e&&e.message||e));window.lastErr=String(e&&e.message||e);if(decErrors>=3&&!gotFrame)fallback('decoder errors');}
             });
             dec.configure({codec,optimizeForLatency:true});
@@ -3232,12 +3285,31 @@ jobs:
             clearTimeout(vWatch);clearInterval(vidTimer);
             console.log('video path gave up:',why);
             // v19.13: image modes are OFF unless the URL asks for them (?fb=1). Video or nothing.
-            if(!FB){setInfo('video unavailable: '+why);decErr=decErr||('no video: '+why);return status();}
+            // v19.37: no silent image fallback and no blank canvas - say the stream is down and offer a retry
+            if(!FB){decErr=decErr||('no video: '+why);h264Down(why);return status();}
             setInfo('video unavailable: '+why+' - showing the image stream instead');
             stopH264();
             startLive('jpg');
             setTimeout(()=>{if(mode==='live'&&!liveGot){setInfo('image stream also empty - switching to plain image frames');startPoll();}},9000);
           }
+          // v19.37: a plain, permanent banner while there is no H.264 picture. Retry rebuilds the video path by hand.
+          function h264Down(why){
+            let b=document.getElementById('h264down');
+            if(!b){
+              b=document.createElement('div');b.id='h264down';
+              b.style.cssText='position:fixed;left:8px;right:8px;bottom:8px;z-index:9999;background:#7a1f1f;color:#fff;padding:10px 12px;border-radius:8px;font:13px system-ui;display:flex;gap:10px;align-items:center';
+              b.innerHTML='<span id="h264downmsg" style="flex:1"></span><button id="h264retry" style="padding:7px 12px;border-radius:6px;border:0;background:#fff;color:#7a1f1f;font-weight:600">Retry</button>';
+              document.body.appendChild(b);
+              document.getElementById('h264retry').onclick=()=>{
+                const el=document.getElementById('h264down'); if(el)el.remove();
+                decErr='';decErrors=0;wsFails=0;h264NoStart=0;gotFrame=false;mode='h264';
+                try{stopH264();}catch(e){}
+                startH264();
+              };
+            }
+            document.getElementById('h264downmsg').textContent='No picture: the H.264 stream is down ('+why+'). Nothing is being shown until it comes back.';
+          }
+          function clearH264Down(){const el=document.getElementById('h264down');if(el)el.remove();}
           function tryNextCodec(){
             vTried++;
             if(vTried>=VCODECS.length){decErr='no supported codec';return fallback('no supported H.264 codec');}
@@ -4533,15 +4605,19 @@ jobs:
           GPU_PREFLIGHT="ok"
           GPU_ICD=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -1)
           GPU_FALLBACK_USED="no"
-          EMU_OPTS="-no-window -no-audio -no-boot-anim -no-snapshot -gpu $EMU_GPU -feature -Vulkan"
-          EMU_OPTS_SAFE="-no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect"
+          # v19.37: 4 GB of guest RAM. The default AVD gets about 2 GB, and Play Store plus a chatty app is enough for the
+          # guest to kill and restart its own foreground app. The host has 16 GB, so this costs nothing.
+          EMU_OPTS="-no-window -no-audio -no-boot-anim -no-snapshot -memory 4096 -gpu $EMU_GPU -feature -Vulkan"
+          EMU_OPTS_SAFE="-no-window -no-audio -no-boot-anim -no-snapshot -memory 4096 -gpu swiftshader_indirect"
           GPU_FALLBACK=1
           if [ "$EMU_GPU" = "lavapipe" ] && [ -z "$GPU_ICD" ]; then
             # swangle is ANGLE on the SwiftShader Vulkan driver the emulator ships itself, so it needs nothing installed
             echo "Mesa's lavapipe driver is not installed on this runner, using swangle instead"
             EMU_GPU=swangle
             GPU_PREFLIGHT="no_lavapipe_icd"
-            EMU_OPTS="-no-window -no-audio -no-boot-anim -no-snapshot -gpu $EMU_GPU -feature -Vulkan"
+            # v19.37: 4 GB of guest RAM. The default AVD gets about 2 GB, and Play Store plus a chatty app is enough for the
+          # guest to kill and restart its own foreground app. The host has 16 GB, so this costs nothing.
+          EMU_OPTS="-no-window -no-audio -no-boot-anim -no-snapshot -memory 4096 -gpu $EMU_GPU -feature -Vulkan"
           fi
           # v19.10: the verdict and the renderer the emulator really picked, in a file publish.sh copies into status.json
           gpu_report() { # $1 = renderer line as read from the emulator log (may be empty)
@@ -4774,6 +4850,12 @@ jobs:
             fi
             stop_ticker
             echo "restored phone booted"
+          # v19.37: the saved phone carries /tmp with it, so a fresh run starts with the PREVIOUS run's logs, live.json
+          # and status.json sitting there. publish.sh then ships another session's diagnostics as if they were this one's.
+          # Wipe them the moment the phone is up, before the server starts. tunnel_url and run.log are this run's own.
+          rm -f /tmp/live.json /tmp/live.json.tmp /tmp/status.json /tmp/device_sdk /tmp/fail_msg
+          : > /tmp/server.log; : > /tmp/scrcpy.log; : > /tmp/diag.log
+          echo "logs reset for this run at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
             emu_renderer
           fi
 
