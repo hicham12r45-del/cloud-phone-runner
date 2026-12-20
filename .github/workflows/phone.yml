@@ -171,7 +171,7 @@ jobs:
               {"id": "ultra", "name": "Ultra-low", "size": 360, "bps": 120_000,   "fps": 10, "gop": 3, "cbr": False, "mw": 240, "jq": 28},
               {"id": "min",  "name": "Min",    "size": 480,  "bps": 350_000,   "fps": 15, "gop": 2, "cbr": False,  "mw": 320, "jq": 35},
               {"id": "low",  "name": "Low",    "size": 720,  "bps": 800_000,   "fps": 20, "gop": 1, "cbr": False,  "mw": 400, "jq": 45},
-              {"id": "med",  "name": "Medium", "size": 800,  "bps": 1_200_000, "fps": 20, "gop": 1, "cbr": False, "mw": 540, "jq": 55},
+              {"id": "med",  "name": "Medium", "size": 800,  "bps": 1_200_000, "fps": 20, "gop": 2, "cbr": False, "mw": 540, "jq": 55},
               {"id": "high", "name": "High",   "size": 1024, "bps": 2_500_000, "fps": 24, "gop": 1, "cbr": False, "mw": 720, "jq": 65},
           ]
           # v19.9: a 360x800 picture at 20 fps and about 1.2 Mbps is the sweet spot on a 4-core runner; "low" is the
@@ -258,6 +258,7 @@ jobs:
                   self.lock = threading.Lock()
                   self.clients = set()
                   self.sps = self.pps = None
+                  self.sps_pps = None     # v19.40: cached SPS/PPS, prepended to every IDR
                   self.gop = []           # list of messages since last keyframe
                   self.gop_bytes = 0
                   self.frames = 0
@@ -335,14 +336,22 @@ jobs:
                       # other NAL types (2-4 partitions, 10+) are ignored
                   if cur_vcl:
                       aus.append(cur)
+                  if self.sps and self.pps:
+                      self.sps_pps = self.sps + self.pps        # v19.40: keep the config packet for IDR prepending
                   for au in aus:
                       types = {t for t, _ in au}
                       key = 5 in types
                       data = b"".join(n for _, n in au)
-                      if key and self.sps and self.pps:
-                          data = self.sps + self.pps + data
-                      if fmp4.clients or (fmp4.proc and fmp4.proc.poll() is None):
-                          fmp4.feed(data, key)     # v19.12: Annex-B in, fMP4 out for the <video> viewers (v19.15: keyframe-gated)
+                      self.publish(data, key)
+
+              def publish(self, data, key):
+                  """v19.40: one access unit out to every viewer. Every IDR carries the cached SPS/PPS, so a viewer that lost
+                  its reference (or joined late) can start decoding at any IDR without waiting for a config packet."""
+                  if key and self.sps_pps:
+                      data = self.sps_pps + data
+                  if fmp4.clients or (fmp4.proc and fmp4.proc.poll() is None):
+                      fmp4.feed(data, key)     # v19.12: Annex-B in, fMP4 out for the <video> viewers (v19.15: keyframe-gated)
+                  if True:
                       msg = (b"\x01" if key else b"\x00") + data
                       with self.lock:
                           self.last_msg = msg
@@ -367,9 +376,9 @@ jobs:
               def add(self, c):
                   with self.lock:
                       self.clients.add(c)
-                      for m in self.gop:
-                          c.q.put(m)
-                      c.have_key = bool(self.gop)
+                      # v19.40 (Claude round 1): no GOP replay. On a weak link a whole-GOP burst is what makes a join stutter;
+                      # the joiner waits for the next IDR instead, which carries its own SPS/PPS and is at most gop seconds away.
+                      c.have_key = False
 
               def remove(self, c):
                   with self.lock:
@@ -394,6 +403,14 @@ jobs:
                       if self.last_restart_t and (time.time() - self.last_restart_t) < 10.0:
                           log("viewer joined %.1fs after the last restart - not restarting again" % (time.time() - self.last_restart_t))
                           return
+                      # v19.39: never restart a live encoder for a joining viewer. If the hub still holds a GOP and frames
+                      # are flowing, replay that GOP into the remuxer instead. Every restart is a brand new encoder, and a
+                      # new encoder mid-stream is exactly the noisy, corrupted picture the viewers then see it recover from.
+                      alive = bool(self.last_frame) and (time.time() - self.last_frame) < 10.0
+                      if self.gop and alive:
+                          # v19.40 (Claude round 1): neither a restart nor a GOP replay - the joiner waits for the next IDR
+                          log("viewer joined: encoder is alive, no restart - the joiner waits for the next IDR")
+                          return
                       self.key_watch = True
                   try:
                       log("viewer joined with no fresh keyframe, restarting the video source now")
@@ -416,6 +433,11 @@ jobs:
                                   return              # a keyframe turned up, every viewer has something to decode
                       if self.restarting or not self.clients:
                           return
+                      with self.lock:
+                          have = bool(self.gop)
+                      if have:                                 # v19.40: never restart a live encoder for a joiner
+                          log("key watch: encoder is alive, no restart - the joiner waits for the next IDR")
+                          return
                       log("viewer joined with no cached keyframe, restarting the video source")
                       restart_source("viewer joined with no cached keyframe")
                   except Exception as e:
@@ -431,6 +453,57 @@ jobs:
           hub = Hub()
           sources = {"proc": None, "ctrl": None}
           ctrl_lock = threading.Lock()
+
+
+          FRAMED = {"on": False}     # v19.40: framed mode (Claude item 2) is implemented in feed_framed() but held back: it changes
+          # the wire protocol and cannot be verified without a device, so the raw path stays live until a run can confirm the parser.
+
+
+          def feed_framed(read, stop_check):
+              """v19.40 (Claude round 1, item 2): the scrcpy framed stream.
+              Preamble with our flags: a 12-byte codec meta (codec id, width, height), then one packet per access unit:
+              12-byte header (u64 pts|flags, u32 size) + Annex-B payload. Config packets (SPS/PPS) are cached and prepended
+              to every IDR by Hub.publish."""
+              buf = b""
+              meta = False
+              got = 0
+              t0 = time.time()
+              while not stop_check():
+                  if len(buf) < 12:
+                      d = read(0.05)
+                      if d is None:
+                          if got == 0 and time.time() - t0 > 20:
+                              log("framed: nothing parsed in 20s, falling back to the raw stream")
+                              FRAMED["on"] = False
+                              return
+                          continue
+                      if not d:
+                          return
+                      buf += d
+                      continue
+                  if not meta:
+                      codec = struct.unpack(">I", buf[:4])[0]
+                      w, h = struct.unpack(">II", buf[4:12])
+                      log("framed: codec=%08x %dx%d" % (codec, w, h))
+                      buf = buf[12:]
+                      meta = True
+                      continue
+                  pts_flags, size = struct.unpack(">QI", buf[:12])
+                  if len(buf) < 12 + size:
+                      d = read(0.05)
+                      if d:
+                          buf += d
+                      continue
+                  payload = buf[12:12 + size]
+                  buf = buf[12 + size:]
+                  is_config = bool(pts_flags >> 63 & 1)
+                  is_key = bool(pts_flags >> 62 & 1)
+                  if is_config:
+                      hub.sps_pps = payload
+                      log("framed: config packet %d bytes" % size)
+                      continue
+                  got += 1
+                  hub.publish(payload, is_key)
 
 
           def feed(read, stop_check):
@@ -472,14 +545,19 @@ jobs:
                      SCRCPY_VERSION, "log_level=info", "tunnel_forward=true", "audio=false", "control=true",
                      # v19.10: stay_awake=true - scrcpy keeps the guest display awake for as long as it mirrors, on top of
                      # run.sh's stay_on_while_plugged_in, so a viewer can never join a screen that went dark.
-                     "raw_stream=true", "cleanup=false", "stay_awake=true", "power_off_on_close=false",
+                     # v19.40: framed mode (Claude item 2) is written but held back - see feed_framed(). Flipping this to
+                     # raw_stream=false + send_frame_meta=true is a one-line change once a run can confirm the parser.
+                     "raw_stream=true",
+                     "cleanup=false", "stay_awake=true", "power_off_on_close=false",
                      f"max_size={L['size']}", f"video_bit_rate={L['bps']}", f"max_fps={5 if cfg['saver'] else L['fps']}",
                      "video_codec=h264"]
               # v15.5: repeat-previous-frame-after keeps frames flowing when the screen is static (the emulator's surface
               # encoder otherwise emits nothing until something changes, which looks like a dead/black stream)
               REP = "repeat-previous-frame-after:long=200000"
               if v == 0:
-                  opts = f"i-frame-interval:int={L['gop']},profile:int=1,level:int=512,{REP}"
+                  # v19.40: 2 s GOP (Claude round 1) - a 1 s IDR burst was queueing the tunnel on a weak link. prepend-sps-pps
+                  # makes every IDR self-contained, so a viewer that lost a reference can start decoding at any IDR.
+                  opts = f"i-frame-interval:int={L['gop']},profile:int=1,level:int=512,prepend-sps-pps-to-idr-frames:int=1,{REP}"
                   if L["cbr"]:
                       opts += ",bitrate-mode:int=2"        # CBR (no level uses it since v15.1)
                   cmd.append("video_codec_options=" + opts)
@@ -556,7 +634,10 @@ jobs:
                   if not r:
                       return None
                   return vs.recv(65536)
-              feed(read, lambda: proc.poll() is not None)
+              if FRAMED["on"]:
+                  feed_framed(read, lambda: proc.poll() is not None)
+              else:
+                  feed(read, lambda: proc.poll() is not None)
               with ctrl_lock:
                   sources["ctrl"] = None
               for s in (vs, cs):
@@ -1007,7 +1088,7 @@ jobs:
 
 
           class WSClient:
-              MAX_AGE = 1.0          # seconds a frame may wait in the send queue before we skip ahead to the next keyframe
+              MAX_AGE = 0.4          # v19.40: a frame waiting longer than this is stale; skip ahead to the next keyframe
 
               def __init__(self, sock):
                   self.sock = sock
@@ -1039,7 +1120,7 @@ jobs:
                           if not key:
                               return
                           self.have_key = True
-                      elif self.q and now - self.q[0][0] > self.MAX_AGE:
+                      elif self.q and (now - self.q[0][0] > self.MAX_AGE or len(self.q) > 4):   # v19.40: cap the queue at 4 frames
                           # client is lagging: drop the stale backlog, resume at the next keyframe (low latency over completeness)
                           self.q.clear()
                           self.drops += 1
@@ -3330,6 +3411,15 @@ jobs:
           }
           setInterval(()=>{
             if(FB) return;
+            // v19.39: 'wc' is a real mode - the WebCodecs viewer. This watchdog used to treat every mode but 'h264' as
+            // wrong and switched to the <video> path about a second after the first WebCodecs frame arrived, which is
+            // the black screen with a climbing "Reconnecting (attempt N)" over a picture that was decoding fine.
+            if(mode==='wc'){
+              const wdead=!wcWs||wcWs.readyState>1;
+              const wstalled=wcDrawn>0&&wcLastAt&&(performance.now()-wcLastAt>6000);
+              if(wdead||wstalled){ try{wcStop();}catch(e){} try{wcStart();}catch(e){} }
+              return;
+            }
             if(mode!=='h264'){ try{startMode('h264');}catch(e){} return; }
             const dead=!ws||ws.readyState>1;
             const stalled=lastFrameAt&&(performance.now()-lastFrameAt>4000);
@@ -3417,7 +3507,7 @@ jobs:
           // Self-contained on purpose: the hub's H.264 over the existing WebSocket, Annex-B parsed here, SPS/PPS taken in-band,
           // VideoDecoder fed timestamped chunks, drawn straight to the canvas. No ffmpeg, no remux, no fragment policy.
           let wcWs=null,wcDec=null,wcSps=null,wcPps=null,wcDrawn=0,wcOut=0,wcFirst=null,wcT0=0,wcErr='',wcTs=0,wcTimer=null,wcKey=false,wcNoPic=null;
-          let wcErrs=0,wcNal='',wcPing=null;   // v19.22: error count and the NAL types of the chunk that threw
+          let wcErrs=0,wcNal='',wcPing=null,wcLastAt=0;   // v19.22: error count and the NAL types of the chunk that threw
           function wcReset(why){
             // v19.21: after a source restart the decoder must be rebuilt - feeding deltas across the discontinuity is exactly
             // the "Decoding error" that stopped the first measurement.
@@ -3471,7 +3561,7 @@ jobs:
               const sup=await VideoDecoder.isConfigSupported({codec:'avc1.42E01E',optimizeForLatency:true});   // v19.31
               if(!sup||!sup.supported){wcNoPicFallback('this browser cannot decode H.264');return;}
             }catch(e){}
-            wcDrawn=0;wcOut=0;wcFirst=null;wcErr='';wcT0=performance.now();wcTs=0;wcSps=null;wcPps=null;wcErrs=0;wcNal='';
+            wcDrawn=0;wcOut=0;wcFirst=null;wcErr='';wcT0=performance.now();wcTs=0;wcSps=null;wcPps=null;wcErrs=0;wcNal='';wcLastAt=0;
             mode='wc';
             const v=document.getElementById('vid'),im=document.getElementById('img'),c2=document.getElementById('cv2');
             if(v)v.style.display='none';if(im)im.style.display='none';if(c2)c2.style.display='none';
@@ -3518,7 +3608,7 @@ jobs:
                 try{
                   wcDec=new VideoDecoder({
                     output:f=>{
-                      wcDrawn++;
+                      wcDrawn++;wcLastAt=performance.now();
                       clearTimeout(wcNoPic);wcNoPic=null;   // v19.31: a picture arrived, the fallback is not needed
                       if(wcFirst==null)wcFirst=Math.round(performance.now()-wcT0);
                       try{
@@ -3622,7 +3712,7 @@ jobs:
             probeSched=setTimeout(()=>{probeSched=null;probeH264();},probeBackoff);
           }
           function probeH264(){
-            if(!canH264()||userPicked||mode==='h264')return;
+            if(!canH264()||userPicked||mode==='h264'||mode==='wc')return;
             const proto=location.protocol==='https:'?'wss:':'ws:';
             let sock=null;
             try{sock=new WebSocket(proto+'//'+location.host+'/ws?probe=1');}catch(e){return;}
@@ -3694,6 +3784,7 @@ jobs:
             const k=curModeKey();const i=MODES.findIndex(m=>m[0]===k);modeBtn.textContent=MODES[i<0?0:i][1]+' \u25BE';}
           function startMode(k){
             if(k!=='h264'&&!FB)k='h264';   // v19.38: H.264, or the explicit fb=1 image mode, nothing else
+            try{wcStop();}catch(e){}       // v19.39: only one viewer at a time
             stopH264();stopPoll();wsFails=0;decErrors=0;liveFails=0;
             try{localStorage.setItem('cp_mode',k);}catch(e){}
             if(k==='live')startLive('jpg');else if(k==='mpeg')startLive('mpeg');else if(k==='h264')startH264();else startPoll();
