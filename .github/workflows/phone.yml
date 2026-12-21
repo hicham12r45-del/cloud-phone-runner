@@ -259,6 +259,7 @@ jobs:
                   self.clients = set()
                   self.sps = self.pps = None
                   self.sps_pps = None     # v19.40: cached SPS/PPS, prepended to every IDR
+                  self.source_fail = 0    # v19.41: how many times the H.264 source has died this session
                   self.gop = []           # list of messages since last keyframe
                   self.gop_bytes = 0
                   self.frames = 0
@@ -555,9 +556,10 @@ jobs:
               # encoder otherwise emits nothing until something changes, which looks like a dead/black stream)
               REP = "repeat-previous-frame-after:long=200000"
               if v == 0:
-                  # v19.40: 2 s GOP (Claude round 1) - a 1 s IDR burst was queueing the tunnel on a weak link. prepend-sps-pps
-                  # makes every IDR self-contained, so a viewer that lost a reference can start decoding at any IDR.
-                  opts = f"i-frame-interval:int={L['gop']},profile:int=1,level:int=512,prepend-sps-pps-to-idr-frames:int=1,{REP}"
+                  # v19.41: 2 s GOP (Claude round 1). prepend-sps-pps-to-idr-frames is NOT passed: this encoder throws
+                  # IllegalArgumentException in native_configure on it (run 50654333816) and scrcpy dies. Hub.publish prepends the
+                  # cached SPS/PPS to every IDR instead, which needs nothing from the encoder.
+                  opts = f"i-frame-interval:int={L['gop']},profile:int=1,level:int=512,{REP}"
                   if L["cbr"]:
                       opts += ",bitrate-mode:int=2"        # CBR (no level uses it since v15.1)
                   cmd.append("video_codec_options=" + opts)
@@ -700,6 +702,22 @@ jobs:
               return total
 
 
+          def loud_scrcpy_failure(why):
+              """v19.41: a dead scrcpy used to look like a working phone on a slow stream, because the server quietly fell back
+              to screenrecord. Now the reason, including the encoder's own last lines from /tmp/scrcpy.log, goes into the log with
+              a SCRCPY FAILED banner and into status.json (hub.err), so a run says what broke instead of looking like a stream bug."""
+              tail = ""
+              try:
+                  with open("/tmp/scrcpy.log", "r", errors="replace") as f:
+                      tail = " | ".join([l.strip() for l in f.read()[-1200:].splitlines() if l.strip()][-4:])
+              except Exception:
+                  pass
+              msg = "scrcpy failed: %s%s" % (why, (" | " + tail) if tail else "")
+              hub.err = msg[:900]
+              hub.source_fail = hub.source_fail + 1
+              log("!! SCRCPY FAILED - the H.264 source died and the server is falling back:", msg[:900])
+
+
           def source_loop():
               prefs = ["scrcpy", "screenrecord"] if SOURCE_PREF == "auto" else [SOURCE_PREF]
               # v15.3: when every scrcpy encoder variant streamed black, screenrecord becomes the preferred source
@@ -756,6 +774,8 @@ jobs:
                           elif name == "scrcpy" and cfg["variant"] == 1:
                               cfg["variant"] = 2           # v15.2: then try the other software encoder
                           log(name, "ended quickly, failures:", bad[name])
+                          if name == "scrcpy":
+                              loud_scrcpy_failure("stream ended after %.0fs" % (time.time() - t0))
                       except Exception as e:
                           # v19.37: a lost device is not an encoder failure - do not burn the source's three tries on it
                           if not device_present():
@@ -770,6 +790,8 @@ jobs:
                           last_fail[name] = time.time()
                           hub.err = "%s: %s" % (name, str(e)[:150])
                           log(name, "failed:", e)
+                          if name == "scrcpy":
+                              loud_scrcpy_failure(str(e))
                   if not did and all(bad.get(n, 0) >= 3 for n in prefs):
                       hub.err = "H.264 sources failed, retrying"
                       hub.source = "none"
@@ -2926,7 +2948,7 @@ jobs:
                           lines = open("/tmp/server.log", errors="replace").read()[-3000:]
                       except Exception:
                           pass
-                      st = {"source": hub.source, "err": hub.err, "frames": hub.frames, "bytes": hub.bytes,
+                      st = {"source": hub.source, "err": hub.err, "source_fail": hub.source_fail, "frames": hub.frames, "bytes": hub.bytes,
                             "idle": round(hub.idle_for(), 1), "clients": len(hub.clients),
                             "control": bool(sources["ctrl"]), "saver": cfg["saver"], "root": ROOT["on"], "time": time_info(), "recording": rec["on"], "level": cur()["id"], "auto": cfg["auto"], "qdelay": adapt["qd"], "screen": [dev["pw"], dev["ph"]], "log": lines,
                             "enc_variant": cfg["variant"], "screen_luma": diag.get("screen_luma"), "wakefulness": diag.get("wakefulness")}
