@@ -1110,17 +1110,28 @@ jobs:
 
 
           class WSClient:
-              MAX_AGE = 0.4          # v19.40: a frame waiting longer than this is stale; skip ahead to the next keyframe
+              MAX_AGE = 0.25         # v19.42: a frame waiting longer than this is stale; skip ahead to the next keyframe
+              WINDOW = int(os.environ.get("WINDOW", "40960"))   # v19.43: bytes in flight; WINDOW=0 disables the gate
 
               def __init__(self, sock):
                   self.sock = sock
+                  # v19.42: THE reason the 61 cap did not hold. The drop policy only bounds OUR queue; the backlog that put the
+                  # picture a minute behind was sitting in the kernel send buffer (Linux defaults to megabytes, which at ~20 KB/s
+                  # is minutes of video). A small send buffer makes the socket refuse data early, so the app-level drop fires
+                  # instead of an invisible queue growing.
+                  try:
+                      sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 64 * 1024)
+                  except Exception:
+                      pass
                   self.cv = threading.Condition()
                   self.q = collections.deque()        # (t_enqueued, is_key, data)
                   self.have_key = False
                   self.alive = True
                   self.wlock = threading.Lock()
                   self.seq = 0
-                  self.sent = collections.OrderedDict()   # seq -> t_enqueued
+                  self.sent = collections.OrderedDict()   # seq -> (t_enqueued, bytes)
+                  self.inflight = 0                       # v19.43: bytes sent but not yet acked
+                  self.gated = 0                          # v19.43: frames held back by the window
                   self.drops = 0
                   self.last_ack = 0.0
                   self.lag = None                     # smoothed seconds from enqueue to ack received
@@ -1142,7 +1153,7 @@ jobs:
                           if not key:
                               return
                           self.have_key = True
-                      elif self.q and (now - self.q[0][0] > self.MAX_AGE or len(self.q) > 4):   # v19.40: cap the queue at 4 frames
+                      elif self.q and (now - self.q[0][0] > self.MAX_AGE or len(self.q) > 2):   # v19.42: two frames, 250 ms
                           # client is lagging: drop the stale backlog, resume at the next keyframe (low latency over completeness)
                           self.q.clear()
                           self.drops += 1
@@ -1163,10 +1174,12 @@ jobs:
 
               def on_ack(self, seq):
                   now = time.time()
-                  t0 = self.sent.get(seq)
-                  if t0 is None:
+                  rec = self.sent.get(seq)
+                  if rec is None:
                       return
+                  t0 = rec[0]
                   for k in [k for k in self.sent if k <= seq]:
+                      self.inflight = max(0, self.inflight - self.sent[k][1])
                       del self.sent[k]
                   lag = now - t0
                   self.lag = lag if self.lag is None else 0.6 * self.lag + 0.4 * lag
@@ -1227,10 +1240,28 @@ jobs:
                               self.send_frame(0x9, b"")       # ping keeps tunnels from idling out
                               continue
                           t_enq, key, m = item
+                          # v19.43: a byte-based in-flight gate. The client acks the newest seq every ~40 ms; until those bytes
+                          # are acked they are sitting in a tunnel that can hold a minute of video. Stop feeding the socket while
+                          # the window is full, and resume at the next IDR so nothing is decoded out of order.
+                          if self.WINDOW and self.inflight > self.WINDOW and self.last_ack and (time.time() - self.last_ack) < 2.0:
+                              self.gated += 1
+                              self.need_key()
+                              continue
+                          if self.sent:
+                              oldest = next(iter(self.sent.values()))
+                              if time.time() - oldest[0] > 4.0:      # nothing acked for 4 s: the link is gone, start over
+                                  self.alive = False
+                                  try:
+                                      self.sock.close()
+                                  except Exception:
+                                      pass
+                                  break
                           self.seq += 1
-                          self.sent[self.seq] = t_enq
+                          self.sent[self.seq] = (t_enq, len(m))
+                          self.inflight += len(m)
                           if len(self.sent) > 2000:
-                              self.sent.popitem(last=False)
+                              t_old, n_old = self.sent.popitem(last=False)[1]
+                              self.inflight = max(0, self.inflight - n_old)
                           self.stats_bytes += len(m)
                           # message: flag(1) seq(4) payload ; m[0] is the key flag, m[1:] the H.264 access unit
                           self.send_frame(0x2, m[:1] + struct.pack(">I", self.seq) + m[1:])
@@ -1312,6 +1343,8 @@ jobs:
                                   c.on_ack(int(d.get("s", 0)))
                                   c.rx_info = d
                               elif t == "key":
+                                  # v19.43: the page is behind and wants a clean restart point. Drop this viewer to the next IDR.
+                                  c.need_key()
                                   # v19.26: a wc viewer asking for a key must not restart the encoder - want_key() restarts the
                                   # source, which is exactly the 3-4 s it was trying to avoid. It just waits for the natural
                                   # keyframe (gop is 1 s); the delayed _key_watch thread is the only fallback.
@@ -3529,7 +3562,8 @@ jobs:
           // Self-contained on purpose: the hub's H.264 over the existing WebSocket, Annex-B parsed here, SPS/PPS taken in-band,
           // VideoDecoder fed timestamped chunks, drawn straight to the canvas. No ffmpeg, no remux, no fragment policy.
           let wcWs=null,wcDec=null,wcSps=null,wcPps=null,wcDrawn=0,wcOut=0,wcFirst=null,wcT0=0,wcErr='',wcTs=0,wcTimer=null,wcKey=false,wcNoPic=null;
-          let wcErrs=0,wcNal='',wcPing=null,wcLastAt=0;   // v19.22: error count and the NAL types of the chunk that threw
+          let wcErrs=0,wcNal='',wcPing=null,wcLastAt=0;
+                    let wcPending=null,wcPendingAt=0,wcPaintRaf=0,wcFrameAge=0,wcDropped=0,wcKeyAsk=false,wcMarks=[];   // v19.42: newest-frame-only paint   // v19.22: error count and the NAL types of the chunk that threw
           function wcReset(why){
             // v19.21: after a source restart the decoder must be rebuilt - feeding deltas across the discontinuity is exactly
             // the "Decoding error" that stopped the first measurement.
@@ -3546,7 +3580,11 @@ jobs:
           }
           function wcStatus(){
             const el2=performance.now()-wcT0;
-            const txt='WebCodecs | first '+(wcFirst==null?'-':wcFirst+'ms')+' | drawn '+wcDrawn+' | chunks '+wcOut+' | errs '+wcErrs+' | '+(el2>1000?(wcDrawn/(el2/1000)).toFixed(1):'0')+' fps'+(wcErr?' | last err '+wcErr:'');
+            // v19.42: a CURRENT rate (last 2 s) instead of the lifetime average that read 3.3 fps on a 12 fps stream,
+                      // plus the age of the newest painted frame and the frames skipped - the three numbers that make "the
+                      // picture is behind" visible at a glance.
+            const rate=(wcMarks.length/2).toFixed(1);
+            const txt='WebCodecs | first '+(wcFirst==null?'-':wcFirst+'ms')+' | '+rate+' fps | age '+wcFrameAge+'ms | drawn '+wcDrawn+' | drop '+wcDropped+' | chunks '+wcOut+' | errs '+wcErrs+(wcErr?' | last err '+wcErr:'');
             // v19.21: own the overlay - the page's own status() repaints its element every second and would hide these numbers
             let box=document.getElementById('wcstat');
             if(!box){
@@ -3633,11 +3671,29 @@ jobs:
                       wcDrawn++;wcLastAt=performance.now();
                       clearTimeout(wcNoPic);wcNoPic=null;   // v19.31: a picture arrived, the fallback is not needed
                       if(wcFirst==null)wcFirst=Math.round(performance.now()-wcT0);
-                      try{
-                        if(cv.width!==f.displayWidth||cv.height!==f.displayHeight){cv.width=f.displayWidth;cv.height=f.displayHeight;}
-                        ctx.drawImage(f,0,0,cv.width,cv.height);
-                      }catch(e){wcErr='draw '+e;}
-                      f.close();
+                      // v19.42: keep only the NEWEST decoded frame and paint it on the next animation frame. Drawing every frame
+                      // in arrival order is what put the picture a minute or two behind the phone: on a link that delivers in
+                      // bursts the whole backlog was drawn instead of being skipped.
+                      if(wcPending){try{wcPending.close();}catch(e){}wcDropped++;}
+                      wcPending=f;wcPendingAt=performance.now();
+                      if(wcPaintRaf)return;
+                      wcPaintRaf=requestAnimationFrame(()=>{
+                        wcPaintRaf=0;const fr=wcPending;wcPending=null;if(!fr)return;
+                        wcFrameAge=Math.round(performance.now()-wcPendingAt);
+                        try{
+                          if(cv.width!==fr.displayWidth||cv.height!==fr.displayHeight){cv.width=fr.displayWidth;cv.height=fr.displayHeight;}
+                          ctx.drawImage(fr,0,0,cv.width,cv.height);
+                        }catch(e){wcErr='draw '+e;}
+                        try{fr.close();}catch(e){}
+                        const now2=performance.now();wcMarks.push(now2);
+                        while(wcMarks.length&&wcMarks[0]<now2-2000)wcMarks.shift();
+                        // a frame that waited this long means we are behind: skip to the next IDR instead of catching up
+                        if(wcFrameAge>500&&!wcKeyAsk){
+                          wcKeyAsk=true;wcKey=false;
+                          try{if(wcWs&&wcWs.readyState===1)wcWs.send(JSON.stringify({t:'key'}));}catch(e){}
+                          setTimeout(()=>{wcKeyAsk=false;},1500);
+                        }
+                      });
                     },
                     error:e=>{wcErrs++;wcReset('nals['+wcNal+'] '+String(e&&e.message||e).slice(0,70));}
                   });
