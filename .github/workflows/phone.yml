@@ -171,7 +171,7 @@ jobs:
               {"id": "ultra", "name": "Ultra-low", "size": 360, "bps": 120_000,   "fps": 10, "gop": 3, "cbr": False, "mw": 240, "jq": 28},
               {"id": "min",  "name": "Min",    "size": 480,  "bps": 350_000,   "fps": 15, "gop": 2, "cbr": False,  "mw": 320, "jq": 35},
               {"id": "low",  "name": "Low",    "size": 720,  "bps": 800_000,   "fps": 20, "gop": 1, "cbr": False,  "mw": 400, "jq": 45},
-              {"id": "med",  "name": "Medium", "size": 800,  "bps": 1_200_000, "fps": 20, "gop": 2, "cbr": False, "mw": 540, "jq": 55},
+              {"id": "med",  "name": "Medium", "size": 800,  "bps": 1_200_000, "fps": 20, "gop": 1, "cbr": False, "mw": 540, "jq": 55},
               {"id": "high", "name": "High",   "size": 1024, "bps": 2_500_000, "fps": 24, "gop": 1, "cbr": False, "mw": 720, "jq": 65},
           ]
           # v19.9: a 360x800 picture at 20 fps and about 1.2 Mbps is the sweet spot on a 4-core runner; "low" is the
@@ -843,9 +843,10 @@ jobs:
                       # v19.12: repeat the last KEYFRAME, not the last access unit. Repeating a delta cannot help a viewer
                       # that has no key yet (the page drops it) and keeps a stuck viewer stuck; an IDR always decodes.
                       kmsg = hub.last_key_msg
-                      if idle > 1.0 and (kmsg or last):
+                      # repeat only if nothing followed the keyframe: resending an older one rewinds the picture
+                      if idle > 1.0 and kmsg and kmsg == last:
                           for c in clients:
-                              c.offer(kmsg or last, False)   # offer() drops it for a client that has no key yet
+                              c.offer(kmsg, True)
                           hub.repeats += 1
                       # v19.25: a wc viewer waits for the natural keyframe (gop is 1 s); it must not trigger a source restart
                       nokey = [c for c in clients if not getattr(c, "have_key", True) and not getattr(c, "wc", False)]
@@ -1110,8 +1111,8 @@ jobs:
 
 
           class WSClient:
-              MAX_AGE = 0.25         # v19.42: a frame waiting longer than this is stale; skip ahead to the next keyframe
-              WINDOW = int(os.environ.get("WINDOW", "40960"))   # v19.43: bytes in flight; WINDOW=0 disables the gate
+              MAX_AGE = 0.8          # v19.42: a frame waiting longer than this is stale; skip ahead to the next keyframe
+              WINDOW = int(os.environ.get("WINDOW", "98304"))   # v19.43: bytes in flight; WINDOW=0 disables the gate
 
               def __init__(self, sock):
                   self.sock = sock
@@ -1153,7 +1154,7 @@ jobs:
                           if not key:
                               return
                           self.have_key = True
-                      elif self.q and (now - self.q[0][0] > self.MAX_AGE or len(self.q) > 2):   # v19.42: two frames, 250 ms
+                      elif self.q and (now - self.q[0][0] > self.MAX_AGE or len(self.q) > 12):   # v19.42: two frames, 250 ms
                           # client is lagging: drop the stale backlog, resume at the next keyframe (low latency over completeness)
                           self.q.clear()
                           self.drops += 1
@@ -1243,19 +1244,20 @@ jobs:
                           # v19.43: a byte-based in-flight gate. The client acks the newest seq every ~40 ms; until those bytes
                           # are acked they are sitting in a tunnel that can hold a minute of video. Stop feeding the socket while
                           # the window is full, and resume at the next IDR so nothing is decoded out of order.
-                          if self.WINDOW and self.inflight > self.WINDOW and self.last_ack and (time.time() - self.last_ack) < 2.0:
+                          oldest = next(iter(self.sent.values()), None)
+                          waited = time.time() - oldest[0] if oldest else 0.0
+                          if waited > 8.0:                        # nothing acked for 8 s: the link is gone, start over
+                              self.alive = False
+                              try:
+                                  self.sock.close()
+                              except Exception:
+                                  pass
+                              break
+                          # delay and bytes in flight both bound the backlog hidden in the tunnel; no timeout reopens the gate
+                          if self.WINDOW and self.last_ack and (waited > 1.2 or self.inflight > max(self.WINDOW, cur()["bps"] // 10)):
                               self.gated += 1
                               self.need_key()
                               continue
-                          if self.sent:
-                              oldest = next(iter(self.sent.values()))
-                              if time.time() - oldest[0] > 4.0:      # nothing acked for 4 s: the link is gone, start over
-                                  self.alive = False
-                                  try:
-                                      self.sock.close()
-                                  except Exception:
-                                      pass
-                                  break
                           self.seq += 1
                           self.sent[self.seq] = (t_enq, len(m))
                           self.inflight += len(m)
@@ -1342,7 +1344,7 @@ jobs:
                               elif t == "ack":
                                   c.on_ack(int(d.get("s", 0)))
                                   c.rx_info = d
-                              elif t == "key":
+                              elif t == "key" and not d.get("name"):   # with a name it is a phone key (Back/Home), not a keyframe request
                                   # v19.43: the page is behind and wants a clean restart point. Drop this viewer to the next IDR.
                                   c.need_key()
                                   # v19.26: a wc viewer asking for a key must not restart the encoder - want_key() restarts the
@@ -1506,7 +1508,7 @@ jobs:
 
           def active_loop():
               while True:
-                  time.sleep(20)
+                  time.sleep(120)
                   if hub.clients:
                       touch_active()
                       wake_screen()  # v15.2: keep the emulator screen from sleeping (black video) while someone watches
@@ -1929,7 +1931,7 @@ jobs:
               screencap is black too). Detect it from the screencap, wake the phone, and restart the source if needed."""
               blacks = 0
               while True:
-                  time.sleep(20)
+                  time.sleep(10 if blacks else 60)
                   try:
                       if not hub.clients and time.time() - shot_cache["t"] > 30:
                           blacks = 0
@@ -3218,7 +3220,7 @@ jobs:
             document.querySelectorAll('[data-p]').forEach(b=>{const p=b.dataset.p;b.classList.toggle('on',p==='auto'?srv.auto:(!srv.auto&&p===srv.level));b.classList.toggle('ac',srv.auto&&p===srv.level);});
           }
           setInterval(()=>{fpsVal=fpsCount;fpsCount=0;kbps=Math.round((rxBytes-rxWin)*8/1000);rxWin=rxBytes;status();},1000);
-          setInterval(()=>{if(ws&&ws.readyState===1&&lastSeq!==ackedSeq){ackedSeq=lastSeq;ws.send(JSON.stringify({t:'ack',s:lastSeq,q:dec?dec.decodeQueueSize:0}));}},250);
+          setInterval(()=>{if(ws&&ws.readyState===1&&lastSeq!==ackedSeq){ackedSeq=lastSeq;ws.send(JSON.stringify({t:'ack',s:lastSeq,q:dec?dec.decodeQueueSize:0}));}},40);
           document.getElementById('statbtn').onclick=()=>{showStats=!showStats;status();};
           document.querySelectorAll('[data-p]').forEach(b=>b.onclick=()=>{
             const p=b.dataset.p;try{localStorage.setItem(PRESET_KEY,p);}catch(e){}
