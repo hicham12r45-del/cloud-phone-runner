@@ -1,0 +1,60 @@
+2026-12-26 12:32:54 scrcpy video connected
+apply_config: nothing to apply
+idle for 45 min, stopping
+stop requested (app, page or idle)
+video: 0.0 fps / 0 kbps now, 3-min average 0.1 fps / 4 kbps, level high, source restarts 4
+avd folder before save:
+total 4549996
+drwxr-xr-x 6 runner runner       4096 Dec 26 14:40 .
+drwxr-xr-x 3 runner runner       4096 Dec 26 12:31 ..
+-rw------- 1 runner runner          0 Dec 26 12:32 bootcompleted.ini
+-rw-r--r-- 1 runner runner   69206016 Dec 26 11:56 cache.img
+-rw-r--r-- 1 runner runner     196616 Dec 26 12:32 cache.img.qcow2
+-rw-r--r-- 1 runner runner       3677 Dec 26 12:31 config.ini
+drwxr-xr-x 3 runner runner       4096 Dec 26 12:32 data
+-rw-r--r-- 1 runner runner        251 Dec 26 12:32 emu-launch-params.txt
+-rw-r--r-- 1 runner runner        113 Dec 26 14:40 emulator-user.ini
+-rw-r--r-- 1 runner runner   18874368 Dec 26 11:56 encryptionkey.img
+-rw-r--r-- 1 runner runner     720896 Dec 26 14:40 encryptionkey.img.qcow2
+-rw-r--r-- 1 runner runner       4211 Dec 26 12:32 hardware-qemu.ini
+-rw-r--r-- 1 runner runner    1862632 Dec 26 12:32 initrd
+drwxr-xr-x 3 runner runner       4096 Dec 26 12:31 modem_simulator
+-rw-r--r-- 1 runner runner          0 Dec 26 12:32 multiinstance.lock
+-rw-r--r-- 1 runner runner         38 Dec 26 12:31 netsim.ini
+-rw-r--r-- 1 runner runner          1 Dec 26 12:31 qemu-version.txt
+-rw-r--r-- 1 runner runner          0 Dec 26 12:32 read-snapshot.txt
+drwxr--r-- 2 runner runner       4096 Dec 26 14:40 snapshots
+drwxr-xr-x 2 runner runner       4096 Dec 26 12:32 tmpAdbCmds
+-rw-r--r-- 1 runner runner 3565158400 Dec 26 11:56 userdata-qemu.img
+-rw-r--r-- 1 runner runner 1090781184 Dec 26 14:40 userdata-qemu.img.qcow2
+-rw-r--r-- 1 runner runner          9 Dec 26 12:31 version_num.cache
+prepared userdata-qemu.img (4318167040 bytes)
+prepared encryptionkey.img (18874368 bytes)
+prepared cache.img (69206016 bytes)
+saving files: userdata-qemu.img encryptionkey.img cache.img + adb keys: adbkey adbkey.pub
+total 4549996
+drwxr-xr-x 6 runner runner       4096 Dec 26 14:40 .
+drwxr-xr-x 3 runner runner       4096 Dec 26 12:31 ..
+-rw------- 1 runner runner          0 Dec 26 12:32 bootcompleted.ini
+-rw-r--r-- 1 runner runner   69206016 Dec 26 11:56 cache.img
+-rw-r--r-- 1 runner runner     196616 Dec 26 12:32 cache.img.qcow2
+-rw-r--r-- 1 runner runner       3677 Dec 26 12:31 config.ini
+drwxr-xr-x 3 runner runner       4096 Dec 26 12:32 data
+-rw-r--r-- 1 runner runner        251 Dec 26 12:32 emu-launch-params.txt
+-rw-r--r-- 1 runner runner        113 Dec 26 14:40 emulator-user.ini
+-rw-r--r-- 1 runner runner   18874368 Dec 26 11:56 encryptionkey.img
+-rw-r--r-- 1 runner runner     720896 Dec 26 14:40 encryptionkey.img.qcow2
+-rw-r--r-- 1 runner runner       4211 Dec 26 12:32 hardware-qemu.ini
+-rw-r--r-- 1 runner runner    1862632 Dec 26 12:32 initrd
+drwxr-xr-x 3 runner runner       4096 Dec 26 12:31 modem_simulator
+-rw-r--r-- 1 runner runner          0 Dec 26 12:32 multiinstance.lock
+-rw-r--r-- 1 runner runner         38 Dec 26 12:31 netsim.ini
+-rw-r--r-- 1 runner runner          1 Dec 26 12:31 qemu-version.txt
+-rw-r--r-- 1 runner runner          0 Dec 26 12:32 read-snapshot.txt
+drwxr--r-- 2 runner runner       4096 Dec 26 14:40 snapshots
+drwxr-xr-x 2 runner runner       4096 Dec 26 12:32 tmpAdbCmds
+-rw-r--r-- 1 runner runner 3565158400 Dec 26 11:56 userdata-qemu.img
+-rw-r--r-- 1 runner runner 1090781184 Dec 26 14:40 userdata-qemu.img.qcow2
+-rw-r--r-- 1 runner runner          9 Dec 26 12:31 version_num.cache
+encrypted size: 4000 MB in 3 part(s)
+Saved 4000 MB (Android 35).
