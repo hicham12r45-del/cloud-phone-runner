@@ -152,6 +152,7 @@ jobs:
           Fallback: v5 style screencap polling (/frame) when the browser cannot decode H.264.
           Stdlib only (Pillow optional, used only for the polling fallback).
           """
+          import concurrent.futures
           import base64, collections, hashlib, hmac, io, json, os, queue, select, socket, struct
           import subprocess, sys, threading, time, urllib.error, urllib.request
           from http.cookies import SimpleCookie
@@ -217,17 +218,27 @@ jobs:
               return False
 
 
+          def android_ready():
+              """adb answers long before Android is usable: scrcpy crashes if the input service is not up yet."""
+              try:
+                  out = subprocess.run(["adb", "shell", "getprop sys.boot_completed; service check input"],
+                                       capture_output=True, text=True, timeout=10).stdout
+              except Exception:
+                  return False
+              return out.split()[:1] == ["1"] and "input: found" in out
+
+
           def wait_for_device(limit=180):
               """v19.37: wait for the device to come back, logging why and when. One restart, not a tight loop."""
               t0 = time.time()
               log("device is gone, waiting for it to answer (limit %ds)" % limit)
               while time.time() - t0 < limit:
-                  if device_present():
+                  if device_present() and android_ready():
                       log("device is back after %.0fs, restarting the video source once" % (time.time() - t0))
                       return True
                   time.sleep(2)
-              log("device did not come back within %ds" % limit)
-              return False
+              log("device not fully ready within %ds" % limit)
+              return device_present()
 
 
           def sh_quote(s):
@@ -716,6 +727,31 @@ jobs:
               hub.err = msg[:900]
               hub.source_fail = hub.source_fail + 1
               log("!! SCRCPY FAILED - the H.264 source died and the server is falling back:", msg[:900])
+
+
+          def full_diag():
+              """Everything useful about this session, collected at the moment the button is pressed."""
+              def sh(cmd):
+                  try:
+                      r = subprocess.run(["bash", "-c", cmd], capture_output=True, timeout=8)
+                      return (r.stdout + r.stderr).decode("utf-8", "replace").strip() or "(empty)"
+                  except Exception as e:
+                      return "(failed: %s)" % type(e).__name__
+              parts = [
+                  ("errors and events (server)", "grep -v ' stats ' /tmp/server.log | tail -n 120"),
+                  ("video numbers", "grep ' stats ' /tmp/server.log | tail -n 12"),
+                  ("phone crashes", "adb logcat -d -b crash -t 80"),
+                  ("phone errors", "adb logcat -d -t 80 '*:E'"),
+                  ("phone state", "adb devices; adb shell 'getprop sys.boot_completed; uptime; cat /proc/meminfo | head -5; df -h /data | tail -1; dumpsys window | grep -m2 mCurrentFocus'"),
+                  ("runner load", "uptime; free -m; df -h /tmp | tail -1; ps aux --sort=-%cpu | head -8 | cut -c1-160"),
+                  ("tunnel", "tail -n 20 /tmp/cloudflared.log /tmp/tunnel.log 2>/dev/null"),
+                  ("emulator", "tail -n 25 /tmp/emulator.log /tmp/emulator2.log 2>/dev/null"),
+                  ("scrcpy", "tail -n 30 /tmp/scrcpy.log"),
+              ]
+              with concurrent.futures.ThreadPoolExecutor(len(parts)) as ex:
+                  out = list(ex.map(sh, [c for _, c in parts]))
+              text = "\n".join("-- %s --\n%s" % (n, o[-6000:]) for (n, _), o in zip(parts, out))
+              return text.replace(TOKEN, "***") if TOKEN else text
 
 
           def source_loop():
@@ -2926,6 +2962,8 @@ jobs:
                       log("fmp4 viewer left, clients=%d" % len(fmp4.clients))
 
               def do_GET(self):
+                  if self.path.split("?")[0] == "/" or self.headers.get("Upgrade", "").lower() == "websocket":
+                      log("open %s ua=%s" % (self.path.split("?")[0], self.headers.get("User-Agent", "")[:120]))
                   u = urlparse(self.path)
                   qs = parse_qs(u.query)
                   if u.path == "/health":
@@ -3023,6 +3061,10 @@ jobs:
               def do_POST(self):
                   u = urlparse(self.path)
                   qs = parse_qs(u.query)
+                  if u.path == "/api/diag":
+                      if not self.authed(qs):
+                          return self.send(401, b"", "text/plain")
+                      return self.send(200, full_diag().encode("utf-8", "replace"), "text/plain; charset=utf-8")
                   if u.path == "/api/login":
                       # password in the request body (never in the URL); sets the session cookie
                       try:
