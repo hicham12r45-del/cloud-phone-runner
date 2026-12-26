@@ -1179,7 +1179,7 @@ jobs:
                   if rec is None:
                       return
                   t0 = rec[0]
-                  for k in [k for k in self.sent if k <= seq]:
+                  for k in [k for k in list(self.sent) if k <= seq]:
                       self.inflight = max(0, self.inflight - self.sent[k][1])
                       del self.sent[k]
                   lag = now - t0
@@ -1235,10 +1235,17 @@ jobs:
                       while self.alive:
                           with self.cv:
                               if not self.q:
-                                  self.cv.wait(5)
+                                  self.cv.wait(2)
                               item = self.q.popleft() if self.q else None
                           if item is None:
                               self.send_frame(0x9, b"")       # ping keeps tunnels from idling out
+                              # a still screen sends no video: tell the page the link is alive so it does not reconnect
+                              self.send_frame(0x1, b'{"t":"hb"}')
+                              if not self.have_key:       # this viewer lost its picture: repaint it from the cached GOP
+                                  with hub.lock:
+                                      gop = list(hub.gop)
+                                  if gop:
+                                      self.preload(gop)
                               continue
                           t_enq, key, m = item
                           # v19.43: a byte-based in-flight gate. The client acks the newest seq every ~40 ms; until those bytes
@@ -1246,7 +1253,7 @@ jobs:
                           # the window is full, and resume at the next IDR so nothing is decoded out of order.
                           oldest = next(iter(self.sent.values()), None)
                           waited = time.time() - oldest[0] if oldest else 0.0
-                          if waited > 8.0:                        # nothing acked for 8 s: the link is gone, start over
+                          if waited > 60.0:                       # AI browsers freeze the page while thinking: only pause (below), do not hang up
                               self.alive = False
                               try:
                                   self.sock.close()
@@ -1427,6 +1434,10 @@ jobs:
                               c.send_frame(0x1, json.dumps(dict(t="stats", **status_dict())).encode())
                           except Exception:
                               pass
+                      if not cl:                        # nobody watching proves nothing about the link: do not climb
+                          adapt["good_since"] = now
+                          adapt["bad_ticks"] = 0
+                          continue
                       if not cfg["auto"] or hub.restarting or now - adapt["last_change"] < 5:
                           continue
                       if now - adapt.setdefault("t0", now) < 30 or hub.frames < 30:
@@ -3640,6 +3651,7 @@ jobs:
             };
             wcWs.onmessage=ev=>{
               if(typeof ev.data==='string'){
+                if(wcLastAt) wcLastAt=performance.now();
                 try{const m=JSON.parse(ev.data);if(m&&m.t==='restart')wcReset('');}catch(e){}
                 return;                                                  // hello/stats/restart: this path needs none of it
               }
@@ -3737,7 +3749,7 @@ jobs:
             const my=ws;
             // v19.11: a stall is not a reason to drop to images. Only a stream that never starts at all is (3 tries).
             const watchdog=setTimeout(()=>{if(my===ws&&!gotFrame){try{my.close();}catch(e){}if(++h264NoStart>=3)fallback('H.264 never started');}},10000);
-            ws.onmessage=ev=>{
+            ws.onmessage=ev=>{ if(typeof ev.data==='string'&&lastFrameAt) lastFrameAt=performance.now();
               if(typeof ev.data==='string'){
                 const m=JSON.parse(ev.data);
                 if(m.t==='hello'){srcName=m.source;srv.level=m.level;srv.auto=m.auto;srv.qd=m.qd;srv.cap=m.cap;
@@ -3914,7 +3926,7 @@ jobs:
             ws=new WebSocket(proto+'//'+location.host+'/wsl?fmt='+fmt);ws.binaryType='arraybuffer';
             const my=ws;
             const watchdog=setTimeout(()=>{if(my===ws&&!liveGot){try{my.close();}catch(e){}fallback('no live picture within 12s'+(liveErr?' ('+liveErr+')':''));}},12000);
-            ws.onmessage=ev=>{
+            ws.onmessage=ev=>{ if(typeof ev.data==='string'&&lastFrameAt) lastFrameAt=performance.now();
               if(typeof ev.data==='string'){
                 const m=JSON.parse(ev.data);
                 if(m.t==='hello'){liveInfo.level=m.level;liveInfo.auto=m.auto;
