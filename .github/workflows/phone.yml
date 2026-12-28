@@ -91,6 +91,7 @@ jobs:
           MSG="${2:-}"
           MSG=$(printf '%s' "$MSG" | tr -d '"\\' | tr '\n' ' ' | head -c 300)
           URL=$(cat /tmp/tunnel_url 2>/dev/null || true)
+          URL_ALT=$(cat /tmp/tunnel_url_alt 2>/dev/null || true)
           rm -rf /tmp/st && mkdir -p /tmp/st && cd /tmp/st || exit 1
           git init -q
           git checkout -q -b phone-status
@@ -101,7 +102,7 @@ jobs:
           # v19.10: which renderer we asked for, what the preflight found, and what the emulator actually picked
           GPU=$(cat /tmp/gpu.json 2>/dev/null | tr -d '\n' || true)
           [ -n "$GPU" ] || GPU='null'
-          printf '{"state":"%s","url":"%s","run_id":%s,"nonce":"%s","msg":"%s","api_req":"%s","api_dev":"%s","live":%s,"gpu":%s}\n' "$STATE" "$URL" "$RUN_ID" "$NONCE" "$MSG" "$REQ_API" "$DEV_API" "$LIVE" "$GPU" > status.json
+          printf '{"state":"%s","url":"%s","url_alt":"%s","run_id":%s,"nonce":"%s","msg":"%s","api_req":"%s","api_dev":"%s","live":%s,"gpu":%s}\n' "$STATE" "$URL" "$URL_ALT" "$RUN_ID" "$NONCE" "$MSG" "$REQ_API" "$DEV_API" "$LIVE" "$GPU" > status.json
           git add status.json
           if [ -f /tmp/shot.png ]; then cp /tmp/shot.png shot.png; git add shot.png; fi
           if [ -f /tmp/server.log ]; then tail -n 60 /tmp/server.log > server.log; git add server.log; fi
@@ -143,6 +144,91 @@ jobs:
           git -c user.name=bot -c user.email=bot@users.noreply.github.com commit -q -m "status $STATE run $RUN_ID"
           git push -q -f "https://x-access-token:${GH_PUSH_TOKEN}@github.com/${REPO}.git" phone-status
           PUB
+          cat > /tmp/tunnel.sh <<'TUNSH'
+          #!/bin/bash
+          # v19.21: tunnel startup shared by the workflow "Start tunnel" step and the run.sh watchdog.
+          #
+          # Why SSH tunnels first: Cloudflare quick tunnels (trycloudflare.com) bot-block some
+          # external browsers/IPs with "Your request was blocked." and the tunnel owner cannot
+          # lift that block (not their domain). localhost.run / Pinggy / Serveo are free, need
+          # no account, and serve plain HTTPS + WebSocket, which is all phone_server.py needs.
+          # Cloudflare is still started as a backup link (url_alt in status.json).
+          #
+          # start_tunnels: writes the primary URL to /tmp/tunnel_url and the backup (if any)
+          # to /tmp/tunnel_url_alt. Returns 0 when a primary URL was found.
+          # Auth is unchanged: the page still requires the #t=<password> login.
+
+          SSH_OPTS="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ConnectTimeout=15 -o ExitOnForwardFailure=yes"
+
+          # try_ssh_tunnel NAME LOGFILE URL_REGEX SSH_ARGS...
+          try_ssh_tunnel() {
+            local name="$1" log="$2" re="$3"; shift 3
+            : > "$log"
+            nohup ssh $SSH_OPTS "$@" > "$log" 2>&1 &
+            local pid=$! url="" i
+            for i in $(seq 1 35); do
+              url=$(grep -oiE "$re" "$log" | head -1 || true)
+              [ -n "$url" ] && break
+              kill -0 "$pid" 2>/dev/null || break
+              sleep 1
+            done
+            if [ -n "$url" ]; then
+              echo "tunnel: $name ready: $url" >&2
+              echo "$url"
+              return 0
+            fi
+            echo "tunnel: $name gave no URL; last log lines:" >&2
+            tail -n 5 "$log" >&2 || true
+            kill "$pid" 2>/dev/null || true
+            return 1
+          }
+
+          start_cloudflare() {
+            local bin="${1:-./cloudflared}" log=/tmp/cf-attempt.log url="" i
+            [ -x "$bin" ] || bin=$(find /home/runner/work -maxdepth 3 -name cloudflared -type f 2>/dev/null | head -1)
+            [ -n "$bin" ] && [ -x "$bin" ] || { echo "tunnel: cloudflared binary not found" >&2; return 1; }
+            : > "$log"
+            nohup "$bin" tunnel --no-autoupdate --url http://localhost:8080 > "$log" 2>&1 &
+            for i in $(seq 1 45); do
+              # cloudflared also logs api.trycloudflare.com (registration), which is not the tunnel
+              url=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$log" | grep -v '^https://api\.trycloudflare\.com$' | head -1 || true)
+              [ -n "$url" ] && break
+              sleep 1
+            done
+            if [ -n "$url" ]; then echo "tunnel: cloudflare ready: $url" >&2; echo "$url"; return 0; fi
+            echo "tunnel: cloudflare gave no URL" >&2
+            tail -n 5 "$log" >&2 || true
+            return 1
+          }
+
+          start_tunnels() {
+            local cf_bin="${1:-./cloudflared}" primary="" alt=""
+            # 1) localhost.run - free, no account, no session time limit, HTTPS+WebSocket
+            primary=$(try_ssh_tunnel "localhost.run" /tmp/tun-lhr.log \
+              'https://[a-z0-9-]+\.lhr\.life' -R 80:localhost:8080 nokey@localhost.run) || primary=""
+            # 2) Pinggy over port 443 - free, no account (free sessions are time-limited)
+            if [ -z "$primary" ]; then
+              primary=$(try_ssh_tunnel "pinggy" /tmp/tun-pinggy.log \
+                'https://[a-z0-9.-]+\.pinggy\.link' -p 443 -R0:localhost:8080 a.pinggy.io) || primary=""
+            fi
+            # 3) Serveo - free, no account
+            if [ -z "$primary" ]; then
+              primary=$(try_ssh_tunnel "serveo" /tmp/tun-serveo.log \
+                'https://[a-z0-9-]+\.serveousercontent\.com' -R 80:localhost:8080 serveo.net) || primary=""
+            fi
+            # Cloudflare always attempted: backup link when an SSH tunnel won, primary otherwise
+            alt=$(start_cloudflare "$cf_bin") || alt=""
+            if [ -z "$primary" ]; then primary="$alt"; alt=""; fi
+            if [ -z "$primary" ]; then
+              rm -f /tmp/tunnel_url /tmp/tunnel_url_alt
+              return 1
+            fi
+            echo "$primary" > /tmp/tunnel_url
+            if [ -n "$alt" ]; then echo "$alt" > /tmp/tunnel_url_alt; else rm -f /tmp/tunnel_url_alt; fi
+            echo "tunnel: primary=$primary alt=${alt:-none}" >&2
+            return 0
+          }
+          TUNSH
           cat > /tmp/phone_server.py <<'PYSRV'
           #!/usr/bin/env python3
           """Cloud Phone v8 web remote for an Android emulator/device.
@@ -5203,22 +5289,15 @@ jobs:
             return 1
           }
           restart_tunnel() {
-            # new quick tunnel; the URL changes, so publish it and the app switches to it
-            [ -n "$CF_BIN" ] || { echo "tunnel watchdog: cloudflared binary not found"; return 1; }
-            echo "tunnel watchdog: restarting cloudflared"
+            # v19.21: restart every tunnel (SSH primary + Cloudflare backup); URLs change, publish the new link
+            echo "tunnel watchdog: restarting tunnels"
             pkill -x cloudflared 2>/dev/null || true
+            pkill -f 'ssh.*(localhost\.run|pinggy\.io|serveo\.net)' 2>/dev/null || true
             sleep 2
-            : > /tmp/cf-attempt.log
-            nohup "$CF_BIN" tunnel --no-autoupdate --url http://localhost:8080 > /tmp/cf-attempt.log 2>&1 &
-            for i in $(seq 1 45); do
-              # v15.4: match only the real quick-tunnel URL; cloudflared also logs api.trycloudflare.com (registration), which is not the tunnel
-              NEWURL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cf-attempt.log | grep -v '^https://api\.trycloudflare\.com$' | head -1 || true)
-              [ -n "$NEWURL" ] && break
-              sleep 1
-            done
-            if [ -n "$NEWURL" ]; then
-              echo "$NEWURL" > /tmp/tunnel_url
-              echo "tunnel watchdog: new url $NEWURL"
+            # shellcheck disable=SC1091
+            source /tmp/tunnel.sh
+            if start_tunnels "$CF_BIN"; then
+              echo "tunnel watchdog: new url $(cat /tmp/tunnel_url)"
               bash /tmp/publish.sh ready "Tunnel was restarted, new link" || true
               return 0
             fi
@@ -5264,7 +5343,7 @@ jobs:
               # v15.4: a healthy tunnel is never restarted. cloudflared dead -> restart at once.
               # Public /health can fail briefly at the Cloudflare edge while the tunnel is fine, so only
               # restart after 3 failed checks in a row (~2 min), and never when we have no URL at all.
-              if ! pgrep -x cloudflared >/dev/null 2>&1; then
+              if ! pgrep -x cloudflared >/dev/null 2>&1 && ! pgrep -f 'ssh.*(localhost\.run|pinggy\.io|serveo\.net)' >/dev/null 2>&1; then
                 TUN_FAILS=3
               elif [ -z "$TURL" ]; then
                 TUN_FAILS=0
@@ -5523,7 +5602,7 @@ jobs:
           if __name__ == "__main__":
               main()
           CFGPY
-          chmod +x /tmp/publish.sh /tmp/run.sh /tmp/save_phone.sh /tmp/restore_dl.sh
+          chmod +x /tmp/publish.sh /tmp/tunnel.sh /tmp/run.sh /tmp/save_phone.sh /tmp/restore_dl.sh
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -5558,45 +5637,17 @@ jobs:
           sha256sum /tmp/scrcpy-server.jar || true
       - name: Start tunnel
         run: |
-          URL=""
-          : > /tmp/cf.log
-          for ATTEMPT in 1 2 3; do
-            echo "Starting Cloudflare quick tunnel (attempt $ATTEMPT/3)..."
-            pkill -x cloudflared 2>/dev/null || true
-            for i in $(seq 1 5); do
-              pgrep -x cloudflared >/dev/null || break
-              sleep 1
-            done
-            ATTEMPT_LOG=/tmp/cf-attempt.log
-            : > "$ATTEMPT_LOG"
-            nohup ./cloudflared tunnel --no-autoupdate --url http://localhost:8080 > "$ATTEMPT_LOG" 2>&1 &
-            CF_PID=$!
-            for i in $(seq 1 45); do
-              # v15.4: match only the real quick-tunnel URL; cloudflared also logs api.trycloudflare.com (registration), which is not the tunnel
-              URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$ATTEMPT_LOG" | grep -v '^https://api\.trycloudflare\.com$' | head -1 || true)
-              if [ -n "$URL" ]; then break; fi
-              if ! kill -0 "$CF_PID" 2>/dev/null; then break; fi
-              sleep 1
-            done
-            {
-              echo "--- cloudflared attempt $ATTEMPT/3 ---"
-              cat "$ATTEMPT_LOG"
-            } >> /tmp/cf.log
-            if [ -n "$URL" ]; then
-              echo "$URL" > /tmp/tunnel_url
-              echo "Cloudflare tunnel ready on attempt $ATTEMPT: $URL"
-              exit 0
-            fi
-            echo "Cloudflare quick tunnel attempt $ATTEMPT did not provide a URL."
-            pkill -x cloudflared 2>/dev/null || true
-            sleep 8
-          done
-          rm -f /tmp/tunnel_url
-          FAIL_MSG="Cloudflare tunnel failed after 3 attempts. Check the cloudflared log for details."
-          echo "$FAIL_MSG" > /tmp/fail_msg
-          echo "Tunnel startup failed. Last cloudflared output:"
-          tail -n 40 /tmp/cf.log || true
-          bash /tmp/publish.sh failed "$FAIL_MSG" || true
+          # v19.21: SSH tunnels (localhost.run/Pinggy/Serveo) are primary - Cloudflare quick
+          # tunnels bot-block some external browsers and the owner cannot lift that block.
+          # Cloudflare still runs as the backup link (url_alt). See runner/tunnel.sh.
+          source /tmp/tunnel.sh
+          if start_tunnels ./cloudflared; then
+            echo "Tunnel ready: $(cat /tmp/tunnel_url)"
+            exit 0
+          fi
+          echo "FAIL_MSG=No tunnel could be started (SSH tunnels and Cloudflare all failed). Check the tunnel logs." >> "$GITHUB_ENV"
+          echo "No tunnel could be started (SSH tunnels and Cloudflare all failed)." > /tmp/fail_msg
+          bash /tmp/publish.sh failed "$(cat /tmp/fail_msg)" || true
           exit 1
       - name: Publish booting status
         run: bash /tmp/publish.sh booting
