@@ -92,6 +92,7 @@ jobs:
           MSG=$(printf '%s' "$MSG" | tr -d '"\\' | tr '\n' ' ' | head -c 300)
           URL=$(cat /tmp/tunnel_url 2>/dev/null || true)
           URL_ALT=$(cat /tmp/tunnel_url_alt 2>/dev/null || true)
+          URLS=$(cat /tmp/tunnel_urls 2>/dev/null || true)
           rm -rf /tmp/st && mkdir -p /tmp/st && cd /tmp/st || exit 1
           git init -q
           git checkout -q -b phone-status
@@ -102,7 +103,7 @@ jobs:
           # v19.10: which renderer we asked for, what the preflight found, and what the emulator actually picked
           GPU=$(cat /tmp/gpu.json 2>/dev/null | tr -d '\n' || true)
           [ -n "$GPU" ] || GPU='null'
-          printf '{"state":"%s","url":"%s","url_alt":"%s","run_id":%s,"nonce":"%s","msg":"%s","api_req":"%s","api_dev":"%s","live":%s,"gpu":%s}\n' "$STATE" "$URL" "$URL_ALT" "$RUN_ID" "$NONCE" "$MSG" "$REQ_API" "$DEV_API" "$LIVE" "$GPU" > status.json
+          printf '{"state":"%s","url":"%s","url_alt":"%s","urls":"%s","run_id":%s,"nonce":"%s","msg":"%s","api_req":"%s","api_dev":"%s","live":%s,"gpu":%s}\n' "$STATE" "$URL" "$URL_ALT" "$URLS" "$RUN_ID" "$NONCE" "$MSG" "$REQ_API" "$DEV_API" "$LIVE" "$GPU" > status.json
           git add status.json
           if [ -f /tmp/shot.png ]; then cp /tmp/shot.png shot.png; git add shot.png; fi
           if [ -f /tmp/server.log ]; then tail -n 60 /tmp/server.log > server.log; git add server.log; fi
@@ -146,87 +147,172 @@ jobs:
           PUB
           cat > /tmp/tunnel.sh <<'TUNSH'
           #!/bin/bash
-          # v19.21: tunnel startup shared by the workflow "Start tunnel" step and the run.sh watchdog.
+          # v19.22: supervised multi-tunnel startup, shared by the workflow "Start tunnel" step
+          # and the run.sh watchdog.
           #
-          # Why SSH tunnels first: Cloudflare quick tunnels (trycloudflare.com) bot-block some
+          # Why: Cloudflare quick tunnels (trycloudflare.com) are stable but bot-block some
           # external browsers/IPs with "Your request was blocked." and the tunnel owner cannot
-          # lift that block (not their domain). localhost.run / Pinggy / Serveo are free, need
-          # no account, and serve plain HTTPS + WebSocket, which is all phone_server.py needs.
-          # Cloudflare is still started as a backup link (url_alt in status.json).
+          # lift that block (not their domain). Free SSH tunnels (localhost.run / Serveo /
+          # Pinggy) are reachable from those browsers but individually flaky: in the field a
+          # Serveo tunnel died mid-session (socket closed -> HTTP 502) and the session was lost.
           #
-          # start_tunnels: writes the primary URL to /tmp/tunnel_url and the backup (if any)
-          # to /tmp/tunnel_url_alt. Returns 0 when a primary URL was found.
-          # Auth is unchanged: the page still requires the #t=<password> login.
+          # Fix: run ALL tunnels at once, each under a supervisor loop that reconnects with
+          # backoff forever, health-check every public URL through /health, and publish every
+          # working URL. Primary = first healthy SSH tunnel (localhost.run, then Serveo, then
+          # Pinggy); Cloudflare is published as an extra alternate. If the primary dies, the
+          # watchdog promotes the next healthy URL and republishes status.json, so a viewer
+          # can switch links without restarting the phone.
+          #
+          # Files written:
+          #   /tmp/tun-<name>.url   last URL seen for that tunnel (supervisor-maintained)
+          #   /tmp/tunnel_url       current primary URL (health-checked)
+          #   /tmp/tunnel_url_alt   next healthy alternate (if any)
+          #   /tmp/tunnel_urls      comma-separated list of ALL healthy URLs, primary first
+          # Auth is unchanged: the page still requires the #t=<password> login on every URL.
 
-          SSH_OPTS="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ConnectTimeout=15 -o ExitOnForwardFailure=yes"
+          SSH_OPTS="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o TCPKeepAlive=yes -o ConnectTimeout=10 -o ExitOnForwardFailure=yes -o LogLevel=ERROR"
 
-          # try_ssh_tunnel NAME LOGFILE URL_REGEX SSH_ARGS...
-          try_ssh_tunnel() {
-            local name="$1" log="$2" re="$3"; shift 3
-            : > "$log"
-            nohup ssh $SSH_OPTS "$@" > "$log" 2>&1 &
-            local pid=$! url="" i
-            for i in $(seq 1 35); do
-              url=$(grep -oiE "$re" "$log" | head -1 || true)
-              [ -n "$url" ] && break
-              kill -0 "$pid" 2>/dev/null || break
-              sleep 1
+          # name|url-regex|ssh-args  (preference order; Cloudflare handled separately)
+          TUN_DEFS=(
+            "lhr|https://[a-z0-9-]+\.lhr\.life|-R 80:localhost:8080 nokey@localhost.run"
+            "serveo|https://[a-z0-9-]+\.serveousercontent\.com|-R 80:localhost:8080 serveo.net"
+            "pinggy|https://[a-z0-9.-]+\.pinggy\.link|-p 443 -R0:localhost:8080 a.pinggy.io"
+          )
+
+          # supervise_ssh NAME REGEX SSH_ARGS... : reconnect forever, publish URL as it appears.
+          # Runs detached; cmdline carries the marker tun-supervise-<name> for pkill.
+          supervise_ssh() {
+            local name="$1" re="$2"; shift 2
+            local log="/tmp/tun-$name.log" urlfile="/tmp/tun-$name.url" delay=2
+            while true; do
+              : > "$log"; rm -f "$urlfile"
+              # shellcheck disable=SC2086
+              ssh $SSH_OPTS "$@" >> "$log" 2>&1 &
+              local pid=$! url="" waited=0
+              while kill -0 "$pid" 2>/dev/null; do
+                if [ -z "$url" ]; then
+                  url=$(grep -oiE "$re" "$log" | head -1 || true)
+                  if [ -n "$url" ]; then
+                    echo "$url" > "$urlfile"
+                    echo "tunnel: $name ready: $url" >&2
+                    delay=2
+                  fi
+                fi
+                # No URL within 45 s: this attempt is stuck, recycle it.
+                waited=$((waited + 1))
+                if [ -z "$url" ] && [ "$waited" -gt 45 ]; then
+                  echo "tunnel: $name gave no URL in 45s, recycling" >&2
+                  kill "$pid" 2>/dev/null || true
+                  break
+                fi
+                sleep 1
+              done
+              wait "$pid" 2>/dev/null
+              rm -f "$urlfile"
+              echo "tunnel: $name exited, reconnecting in ${delay}s" >&2
+              sleep "$delay"
+              delay=$((delay * 2)); [ "$delay" -gt 30 ] && delay=30
             done
-            if [ -n "$url" ]; then
-              echo "tunnel: $name ready: $url" >&2
-              echo "$url"
-              return 0
-            fi
-            echo "tunnel: $name gave no URL; last log lines:" >&2
-            tail -n 5 "$log" >&2 || true
-            kill "$pid" 2>/dev/null || true
-            return 1
           }
 
-          start_cloudflare() {
-            local bin="${1:-./cloudflared}" log=/tmp/cf-attempt.log url="" i
-            [ -x "$bin" ] || bin=$(find /home/runner/work -maxdepth 3 -name cloudflared -type f 2>/dev/null | head -1)
-            [ -n "$bin" ] && [ -x "$bin" ] || { echo "tunnel: cloudflared binary not found" >&2; return 1; }
-            : > "$log"
-            nohup "$bin" tunnel --no-autoupdate --url http://localhost:8080 > "$log" 2>&1 &
-            for i in $(seq 1 45); do
-              # cloudflared also logs api.trycloudflare.com (registration), which is not the tunnel
-              url=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$log" | grep -v '^https://api\.trycloudflare\.com$' | head -1 || true)
-              [ -n "$url" ] && break
-              sleep 1
+          supervise_cloudflare() {
+            local bin="$1" log=/tmp/tun-cf.log urlfile=/tmp/tun-cf.url delay=2
+            while true; do
+              : > "$log"; rm -f "$urlfile"
+              "$bin" tunnel --no-autoupdate --url http://localhost:8080 >> "$log" 2>&1 &
+              local pid=$! url="" waited=0
+              while kill -0 "$pid" 2>/dev/null; do
+                if [ -z "$url" ]; then
+                  # cloudflared also logs api.trycloudflare.com (registration), which is not the tunnel
+                  url=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$log" | grep -v '^https://api\.trycloudflare\.com$' | head -1 || true)
+                  if [ -n "$url" ]; then
+                    echo "$url" > "$urlfile"
+                    echo "tunnel: cloudflare ready: $url" >&2
+                    delay=2
+                  fi
+                fi
+                waited=$((waited + 1))
+                if [ -z "$url" ] && [ "$waited" -gt 60 ]; then
+                  echo "tunnel: cloudflare gave no URL in 60s, recycling" >&2
+                  kill "$pid" 2>/dev/null || true
+                  break
+                fi
+                sleep 1
+              done
+              wait "$pid" 2>/dev/null
+              rm -f "$urlfile"
+              echo "tunnel: cloudflare exited, reconnecting in ${delay}s" >&2
+              sleep "$delay"
+              delay=$((delay * 2)); [ "$delay" -gt 30 ] && delay=30
             done
-            if [ -n "$url" ]; then echo "tunnel: cloudflare ready: $url" >&2; echo "$url"; return 0; fi
-            echo "tunnel: cloudflare gave no URL" >&2
-            tail -n 5 "$log" >&2 || true
-            return 1
+          }
+
+          tunnel_healthy() {
+            # Public end-to-end check: the URL must serve the phone server's /health.
+            curl -s -m 8 -o /dev/null -w '%{http_code}' "$1/health" 2>/dev/null | grep -q '^200$'
+          }
+
+          # refresh_tunnel_urls: health-check every known URL, rewrite primary/alt/list files.
+          # Returns 0 when at least one healthy URL exists. Echoes "changed" if primary changed.
+          refresh_tunnel_urls() {
+            local healthy=() name url
+            for def in "${TUN_DEFS[@]}"; do
+              name="${def%%|*}"
+              url=$(cat "/tmp/tun-$name.url" 2>/dev/null || true)
+              [ -n "$url" ] && tunnel_healthy "$url" && healthy+=("$url")
+            done
+            url=$(cat /tmp/tun-cf.url 2>/dev/null || true)
+            # Cloudflare last: stable, but bot-blocks some browsers, so never primary while an SSH tunnel works.
+            [ -n "$url" ] && tunnel_healthy "$url" && healthy+=("$url")
+            local old_primary
+            old_primary=$(cat /tmp/tunnel_url 2>/dev/null || true)
+            if [ "${#healthy[@]}" -eq 0 ]; then
+              rm -f /tmp/tunnel_url /tmp/tunnel_url_alt /tmp/tunnel_urls
+              return 1
+            fi
+            echo "${healthy[0]}" > /tmp/tunnel_url
+            if [ "${#healthy[@]}" -gt 1 ]; then echo "${healthy[1]}" > /tmp/tunnel_url_alt; else rm -f /tmp/tunnel_url_alt; fi
+            ( IFS=,; echo "${healthy[*]}" ) > /tmp/tunnel_urls
+            [ "${healthy[0]}" != "$old_primary" ] && echo changed
+            return 0
+          }
+
+          kill_tunnels() {
+            pkill -f 'tun-supervise-' 2>/dev/null || true
+            pkill -x cloudflared 2>/dev/null || true
+            pkill -f 'ssh.*(localhost\.run|pinggy\.io|serveo\.net)' 2>/dev/null || true
+            sleep 1
+            rm -f /tmp/tun-lhr.url /tmp/tun-serveo.url /tmp/tun-pinggy.url /tmp/tun-cf.url
           }
 
           start_tunnels() {
-            local cf_bin="${1:-./cloudflared}" primary="" alt=""
-            # 1) localhost.run - free, no account, no session time limit, HTTPS+WebSocket
-            primary=$(try_ssh_tunnel "localhost.run" /tmp/tun-lhr.log \
-              'https://[a-z0-9-]+\.lhr\.life' -R 80:localhost:8080 nokey@localhost.run) || primary=""
-            # 2) Pinggy over port 443 - free, no account (free sessions are time-limited)
-            if [ -z "$primary" ]; then
-              primary=$(try_ssh_tunnel "pinggy" /tmp/tun-pinggy.log \
-                'https://[a-z0-9.-]+\.pinggy\.link' -p 443 -R0:localhost:8080 a.pinggy.io) || primary=""
+            local cf_bin="${1:-./cloudflared}"
+            [ -x "$cf_bin" ] || cf_bin=$(find /home/runner/work -maxdepth 3 -name cloudflared -type f 2>/dev/null | head -1)
+            kill_tunnels
+            local def name rest re args
+            for def in "${TUN_DEFS[@]}"; do
+              name="${def%%|*}"; rest="${def#*|}"; re="${rest%%|*}"; args="${rest#*|}"
+              # Detached supervisor; exec -a gives pkill a stable marker.
+              nohup bash -c "exec -a tun-supervise-$name bash -c 'source /tmp/tunnel.sh; supervise_ssh \"\$@\"' _ '$name' '$re' $args" \
+                >> "/tmp/tun-$name-sup.log" 2>&1 &
+            done
+            if [ -n "$cf_bin" ] && [ -x "$cf_bin" ]; then
+              nohup bash -c "exec -a tun-supervise-cf bash -c 'source /tmp/tunnel.sh; supervise_cloudflare \"\$@\"' _ '$cf_bin'" \
+                >> /tmp/tun-cf-sup.log 2>&1 &
+            else
+              echo "tunnel: cloudflared binary not found, SSH tunnels only" >&2
             fi
-            # 3) Serveo - free, no account
-            if [ -z "$primary" ]; then
-              primary=$(try_ssh_tunnel "serveo" /tmp/tun-serveo.log \
-                'https://[a-z0-9-]+\.serveousercontent\.com' -R 80:localhost:8080 serveo.net) || primary=""
-            fi
-            # Cloudflare always attempted: backup link when an SSH tunnel won, primary otherwise
-            alt=$(start_cloudflare "$cf_bin") || alt=""
-            if [ -z "$primary" ]; then primary="$alt"; alt=""; fi
-            if [ -z "$primary" ]; then
-              rm -f /tmp/tunnel_url /tmp/tunnel_url_alt
-              return 1
-            fi
-            echo "$primary" > /tmp/tunnel_url
-            if [ -n "$alt" ]; then echo "$alt" > /tmp/tunnel_url_alt; else rm -f /tmp/tunnel_url_alt; fi
-            echo "tunnel: primary=$primary alt=${alt:-none}" >&2
-            return 0
+            # Wait for the first healthy URL (any tunnel), up to ~60 s.
+            local i
+            for i in $(seq 1 30); do
+              if refresh_tunnel_urls >/dev/null; then
+                echo "tunnel: primary=$(cat /tmp/tunnel_url) all=$(cat /tmp/tunnel_urls)" >&2
+                return 0
+              fi
+              sleep 2
+            done
+            echo "tunnel: no healthy tunnel after 60s" >&2
+            return 1
           }
           TUNSH
           cat > /tmp/phone_server.py <<'PYSRV'
@@ -1100,7 +1186,10 @@ jobs:
 
           def open_app(name, pkg=None):
               if name == "apps":
-                  w, h = dev["pw"] or 1080, dev["ph"] or 1920
+                  try:
+                      w, h = logical_size()
+                  except Exception:
+                      w, h = dev["pw"] or 1080, dev["ph"] or 1920
                   adb("shell", "input", "keyevent", "3")
                   time.sleep(0.3)
                   adb("shell", "input", "swipe", str(w // 2), str(int(h * .8)), str(w // 2), str(int(h * .2)), "250")
@@ -1120,12 +1209,35 @@ jobs:
           touch_state = {"down": None}
 
 
-          def px_phys(fx, fy):
+          def logical_size():
+              """v19.22: adb input coordinates live in the CURRENT display orientation, while wm size
+              reports the portrait physical panel. Mapping landscape fractions onto portrait pixels is
+              what made taps land transposed (top-right opened an app on the opposite side).
+              The streamed video aspect is ground truth for what is on screen; user_rotation is fallback."""
               if not dev["pw"]:
                   refresh_size()
               w, h = dev["pw"], dev["ph"]
               if not w:
                   raise RuntimeError("no screen size")
+              vw, vh = video_size()
+              landscape = None
+              if vw and vh:
+                  landscape = vw > vh
+              else:
+                  try:
+                      rot = adb("shell", "settings", "get", "system", "user_rotation", timeout=5).strip()
+                      landscape = rot in ("1", "3")
+                  except Exception:
+                      landscape = False
+              if landscape and h > w:
+                  return h, w
+              if not landscape and w > h:
+                  return h, w
+              return w, h
+
+
+          def px_phys(fx, fy):
+              w, h = logical_size()
               fx = min(max(float(fx), 0.0), 1.0)
               fy = min(max(float(fy), 0.0), 1.0)
               return str(min(w - 1, round(fx * w))), str(min(h - 1, round(fy * h)))
@@ -3234,7 +3346,7 @@ jobs:
           html,body{margin:0;height:100%;height:100dvh;-webkit-text-size-adjust:100%;-webkit-tap-highlight-color:transparent;touch-action:none;background:#111;color:#ddd;font-family:sans-serif;overflow:hidden;overscroll-behavior:none}
           #wrap{display:flex;flex-direction:column;height:100%}
           #scr{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;position:relative}
-          #cv,#cv2,#img{max-width:100%;max-height:100%;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-user-drag:none;background:#000}
+          #cv,#cv2,#img,#vid{width:auto;height:auto;max-width:100%;max-height:100%;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-user-drag:none;background:#000}
           .row{display:flex;gap:6px;padding:5px 6px;background:#222}
           .row button{flex:1;padding:11px 0;font-size:15px;border:0;border-radius:8px;background:#444;color:#fff}
           .row.apps button{background:#335;font-size:13px;padding:9px 0}
@@ -3260,7 +3372,7 @@ jobs:
           #kb button{flex:1;min-width:0;padding:10px 0;font-size:17px;border:0;border-radius:6px;background:#555;color:#fff}
           #kb button.fn{background:#357;font-size:13px}
           #tools pre{font-size:11px;white-space:pre-wrap;background:#111;color:#cfc;padding:6px;border-radius:6px;max-height:30vh;overflow:auto}
-          </style></head><body><div id=wrap><div id=scr><canvas id=cv width=360 height=640></canvas><video id=vid muted playsinline autoplay style="display:none;width:100%;height:100%;object-fit:contain;background:#000"></video><canvas id=cv2 width=360 height=640 style="display:none"></canvas><img id=img alt="" draggable=false style="display:none">
+          </style></head><body><div id=wrap><div id=scr><canvas id=cv width=360 height=640></canvas><video id=vid muted playsinline autoplay style="display:none;object-fit:contain;background:#000;touch-action:none"></video><canvas id=cv2 width=360 height=640 style="display:none"></canvas><img id=img alt="" draggable=false style="display:none">
           <div id=st>starting...</div><button id=mode>...</button></div>
           <div class="row q" id=qrow><button data-p=auto>Auto</button><button data-p=ultra>Ultra</button><button data-p=min>Min</button><button data-p=low>Low</button><button data-p=med>Medium</button><button data-p=high>High</button><button id=statbtn style="flex:.7">Stats</button><button id=toolsbtn style="flex:.8">Tools</button></div>
           <div class=row><button data-k=back>&#9664;</button><button data-k=home>&#9679;</button><button data-k=recents>&#9632;</button><button data-k=del>&#9003;</button><button data-k=power>&#9211;</button></div>
@@ -3702,7 +3814,7 @@ jobs:
           // ---------------------------------------------------------------- v19.21: direct WebCodecs viewer
           // Self-contained on purpose: the hub's H.264 over the existing WebSocket, Annex-B parsed here, SPS/PPS taken in-band,
           // VideoDecoder fed timestamped chunks, drawn straight to the canvas. No ffmpeg, no remux, no fragment policy.
-          let wcWs=null,wcDec=null,wcSps=null,wcPps=null,wcDrawn=0,wcOut=0,wcFirst=null,wcT0=0,wcErr='',wcTs=0,wcTimer=null,wcKey=false,wcNoPic=null;
+          let wcWs=null,wcDec=null,wcWant=false,wcRetry=0,wcRetryT=null,wcSps=null,wcPps=null,wcDrawn=0,wcOut=0,wcFirst=null,wcT0=0,wcErr='',wcTs=0,wcTimer=null,wcKey=false,wcNoPic=null;
           let wcErrs=0,wcNal='',wcPing=null,wcLastAt=0;
                     let wcPending=null,wcPendingAt=0,wcPaintRaf=0,wcFrameAge=0,wcDropped=0,wcKeyAsk=false,wcMarks=[];   // v19.42: newest-frame-only paint   // v19.22: error count and the NAL types of the chunk that threw
           function wcReset(why){
@@ -3715,6 +3827,7 @@ jobs:
             if(why)wcErr=why;
           }
           function wcStop(){
+            wcWant=false;clearTimeout(wcRetryT);wcRetryT=null;
             clearInterval(wcTimer);wcTimer=null;clearInterval(wcPing);wcPing=null;clearTimeout(wcNoPic);wcNoPic=null;
             try{if(wcWs)wcWs.close();}catch(e){}wcWs=null;
             try{if(wcDec)wcDec.close();}catch(e){}wcDec=null;
@@ -3756,7 +3869,7 @@ jobs:
             try{startMode('h264');setTimeout(()=>autoSpeed(false),4000);}catch(e){}
           }
           async function wcStart(){
-            wcStop();
+            wcStop();wcWant=true;activeEl=cv;
             if(!WC_CAP){wcNoPicFallback('this browser has no WebCodecs');return;}          // v19.31
             try{
               const sup=await VideoDecoder.isConfigSupported({codec:'avc1.42E01E',optimizeForLatency:true});   // v19.31
@@ -3812,7 +3925,7 @@ jobs:
                     output:f=>{
                       wcDrawn++;wcLastAt=performance.now();
                       clearTimeout(wcNoPic);wcNoPic=null;   // v19.31: a picture arrived, the fallback is not needed
-                      if(wcFirst==null)wcFirst=Math.round(performance.now()-wcT0);
+                      if(wcFirst==null){wcFirst=Math.round(performance.now()-wcT0);wcRetry=0;}
                       // v19.42: keep only the NEWEST decoded frame and paint it on the next animation frame. Drawing every frame
                       // in arrival order is what put the picture a minute or two behind the phone: on a link that delivers in
                       // bursts the whole backlog was drawn instead of being skipped.
@@ -3858,7 +3971,11 @@ jobs:
               try{wcDec.decode(new EncodedVideoChunk({type:key?'key':'delta',timestamp:wcTs,data:smp}));}
               catch(e){wcErrs++;wcErr='nals['+wcNal+'] '+e;}
             };
-            wcWs.onclose=()=>{if(mode==='wc')wcErr=wcErr||'socket closed';};
+            wcWs.onclose=()=>{if(mode!=='wc'||!wcWant)return;wcErr='socket closed - reconnecting';
+              // v19.22: a dropped tunnel/socket must not freeze the viewer forever: reconnect with backoff.
+              // The login cookie is per-origin, so this recovers whenever the same URL comes back.
+              const wait=Math.min(8000,800*Math.pow(2,wcRetry++));
+              clearTimeout(wcRetryT);wcRetryT=setTimeout(()=>{if(wcWant&&mode==='wc')wcStart();},wait);};
             wcTimer=setInterval(wcStatus,500);
             clearTimeout(wcNoPic);wcNoPic=setTimeout(()=>wcNoPicFallback(wcErr||'no frames'),6000);   // v19.31
             wcStatus();
@@ -4076,18 +4193,25 @@ jobs:
 
           // ---------- input
           function post(p,d){return fetch(p+'?'+q,{method:'POST',body:JSON.stringify(d),headers:{'Content-Type':'application/json'}}).catch(()=>{});}
-          function wsMode(){return mode==='h264'||mode==='live';}
+          function wsMode(){return mode==='h264'||mode==='live'||mode==='wc';}
+          function curWs(){return mode==='wc'?wcWs:ws;}
           function send(d,httpPath){
-            if(wsMode()&&ws&&ws.readyState===1)ws.send(JSON.stringify(d));
+            const w=curWs();
+            if(wsMode()&&w&&w.readyState===1)w.send(JSON.stringify(d));
             else if(httpPath)post(httpPath,d.http||d);
           }
-          function frac(e){const r=activeEl.getBoundingClientRect();return [Math.min(1,Math.max(0,(e.clientX-r.left)/r.width)),Math.min(1,Math.max(0,(e.clientY-r.top)/r.height))];}
+          function frac(e){const el=activeEl,r=el.getBoundingClientRect();
+            const iw=el.videoWidth||el.naturalWidth||el.width||r.width, ih=el.videoHeight||el.naturalHeight||el.height||r.height;
+            let w=r.width,h=r.height,x0=r.left,y0=r.top;
+            if(iw>0&&ih>0){const sc=Math.min(r.width/iw,r.height/ih);w=iw*sc;h=ih*sc;x0=r.left+(r.width-w)/2;y0=r.top+(r.height-h)/2;}
+            return [Math.min(1,Math.max(0,(e.clientX-x0)/w)),Math.min(1,Math.max(0,(e.clientY-y0)/h))];}
           let down=null,lastMove=0;
           const ptrs=new Map();
           function touchBin(a,e,idx){ // 10 bytes: action u8, x u16, y u16, w u16, h u16, finger u8 (much smaller than JSON on a weak link)
-            if(!ws||ws.readyState!==1)return;const [x,y]=frac(e);const b=new DataView(new ArrayBuffer(10));b.setUint8(9,idx||0);
-            b.setUint8(0,a);b.setUint16(1,Math.round(x*65535));b.setUint16(3,Math.round(y*65535));b.setUint16(5,activeEl.width||cv.width);b.setUint16(7,activeEl.height||cv.height);ws.send(b.buffer);}
-          for(const el of [cv,cv2,img]){
+            const w=curWs();if(!w||w.readyState!==1)return;const [x,y]=frac(e);const b=new DataView(new ArrayBuffer(10));b.setUint8(9,idx||0);
+            const vw=activeEl.videoWidth||activeEl.naturalWidth||activeEl.width||cv.width, vh=activeEl.videoHeight||activeEl.naturalHeight||activeEl.height||cv.height;
+            b.setUint8(0,a);b.setUint16(1,Math.round(x*65535));b.setUint16(3,Math.round(y*65535));b.setUint16(5,vw);b.setUint16(7,vh);w.send(b.buffer);}
+          for(const el of [cv,cv2,img,vid]){
             el.addEventListener('pointerdown',e=>{e.preventDefault();el.setPointerCapture(e.pointerId);
               if(wsMode()){if(ptrs.size>=2)return;const idx=[...ptrs.values()].includes(0)?1:0;ptrs.set(e.pointerId,idx);touchBin(0,e,idx);}
               else{const [x,y]=frac(e);down={x,y,cx:e.clientX,cy:e.clientY,t:Date.now()};}});
@@ -5289,11 +5413,9 @@ jobs:
             return 1
           }
           restart_tunnel() {
-            # v19.21: restart every tunnel (SSH primary + Cloudflare backup); URLs change, publish the new link
-            echo "tunnel watchdog: restarting tunnels"
-            pkill -x cloudflared 2>/dev/null || true
-            pkill -f 'ssh.*(localhost\.run|pinggy\.io|serveo\.net)' 2>/dev/null || true
-            sleep 2
+            # v19.22: tunnels are supervised individually and reconnect on their own; a full restart
+            # is only the last resort when NO tunnel is healthy.
+            echo "tunnel watchdog: restarting all tunnels"
             # shellcheck disable=SC1091
             source /tmp/tunnel.sh
             if start_tunnels "$CF_BIN"; then
@@ -5337,23 +5459,27 @@ jobs:
                 break
               fi
             fi
-            if [ $((NOW - TUN_CHECK)) -ge 45 ]; then
+            if [ $((NOW - TUN_CHECK)) -ge 20 ]; then
               TUN_CHECK=$NOW
-              TURL=$(cat /tmp/tunnel_url 2>/dev/null || true)
-              # v15.4: a healthy tunnel is never restarted. cloudflared dead -> restart at once.
-              # Public /health can fail briefly at the Cloudflare edge while the tunnel is fine, so only
-              # restart after 3 failed checks in a row (~2 min), and never when we have no URL at all.
-              if ! pgrep -x cloudflared >/dev/null 2>&1 && ! pgrep -f 'ssh.*(localhost\.run|pinggy\.io|serveo\.net)' >/dev/null 2>&1; then
-                TUN_FAILS=3
-              elif [ -z "$TURL" ]; then
+              # v19.22: health-check ALL tunnels through their public /health. Supervisors reconnect
+              # dead tunnels by themselves; here we only promote the next healthy URL to primary and
+              # republish, so viewers can switch links instead of losing the session. A full restart
+              # happens only when nothing is healthy for 3 checks in a row (~1 min).
+              # shellcheck disable=SC1091
+              source /tmp/tunnel.sh
+              CHANGED=$(refresh_tunnel_urls) && TUN_OK=1 || TUN_OK=0
+              if [ "$TUN_OK" = 1 ]; then
                 TUN_FAILS=0
-              elif curl -s -m 10 -o /dev/null -w '%{http_code}' "$TURL/health" 2>/dev/null | grep -q '^200$'; then
-                TUN_FAILS=0
+                if [ "$CHANGED" = changed ]; then
+                  echo "tunnel watchdog: primary is now $(cat /tmp/tunnel_url) (all: $(cat /tmp/tunnel_urls))"
+                  bash /tmp/publish.sh ready "Tunnel changed, new link" || true
+                fi
               else
                 TUN_FAILS=$((TUN_FAILS + 1))
-              fi
-              if [ "$TUN_FAILS" -ge 3 ]; then
-                restart_tunnel && TUN_FAILS=0 || TUN_FAILS=1
+                echo "tunnel watchdog: no healthy tunnel (check $TUN_FAILS)"
+                if [ "$TUN_FAILS" -ge 3 ]; then
+                  restart_tunnel && TUN_FAILS=0 || TUN_FAILS=1
+                fi
               fi
             fi
             if [ $((NOW - LAST)) -ge 90 ]; then
