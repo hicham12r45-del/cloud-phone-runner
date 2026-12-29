@@ -252,29 +252,68 @@ jobs:
             curl -s -m 8 -o /dev/null -w '%{http_code}' "$1/health" 2>/dev/null | grep -q '^200$'
           }
 
-          # refresh_tunnel_urls: health-check every known URL, rewrite primary/alt/list files.
-          # Returns 0 when at least one healthy URL exists. Echoes "changed" if primary changed.
-          refresh_tunnel_urls() {
-            local healthy=() name url
+          # assigned_tunnel_urls: every URL a supervisor has been assigned, preference order
+          # (localhost.run > Serveo > Pinggy > Cloudflare), one per line. No health check.
+          assigned_tunnel_urls() {
+            local def name url
             for def in "${TUN_DEFS[@]}"; do
               name="${def%%|*}"
               url=$(cat "/tmp/tun-$name.url" 2>/dev/null || true)
-              [ -n "$url" ] && tunnel_healthy "$url" && healthy+=("$url")
+              [ -n "$url" ] && echo "$url"
             done
             url=$(cat /tmp/tun-cf.url 2>/dev/null || true)
-            # Cloudflare last: stable, but bot-blocks some browsers, so never primary while an SSH tunnel works.
-            [ -n "$url" ] && tunnel_healthy "$url" && healthy+=("$url")
+            [ -n "$url" ] && echo "$url"
+            return 0
+          }
+
+          # publish_tunnel_urls URL...: rewrite primary/alt/list files from the given URLs
+          # (preference order). Echoes "changed" if the primary changed.
+          publish_tunnel_urls() {
             local old_primary
             old_primary=$(cat /tmp/tunnel_url 2>/dev/null || true)
-            if [ "${#healthy[@]}" -eq 0 ]; then
+            if [ "$#" -eq 0 ]; then
               rm -f /tmp/tunnel_url /tmp/tunnel_url_alt /tmp/tunnel_urls
               return 1
             fi
-            echo "${healthy[0]}" > /tmp/tunnel_url
-            if [ "${#healthy[@]}" -gt 1 ]; then echo "${healthy[1]}" > /tmp/tunnel_url_alt; else rm -f /tmp/tunnel_url_alt; fi
-            ( IFS=,; echo "${healthy[*]}" ) > /tmp/tunnel_urls
-            [ "${healthy[0]}" != "$old_primary" ] && echo changed
+            echo "$1" > /tmp/tunnel_url
+            if [ "$#" -gt 1 ]; then echo "$2" > /tmp/tunnel_url_alt; else rm -f /tmp/tunnel_url_alt; fi
+            ( IFS=,; echo "$*" ) > /tmp/tunnel_urls
+            [ "$1" != "$old_primary" ] && echo changed
             return 0
+          }
+
+          # refresh_tunnel_urls: health-check every known URL, rewrite primary/alt/list files.
+          # Returns 0 when at least one healthy URL exists. Echoes "changed" if primary changed.
+          # NOTE: only meaningful once phone_server.py is listening on localhost:8080. The
+          # workflow "Start tunnel" step runs BEFORE the emulator/server, so startup uses
+          # assigned URLs instead (see start_tunnels); the run.sh watchdog uses this.
+          refresh_tunnel_urls() {
+            local healthy=() url
+            while IFS= read -r url; do
+              [ -n "$url" ] && tunnel_healthy "$url" && healthy+=("$url")
+            done <<EOF
+          $(assigned_tunnel_urls)
+          EOF
+            publish_tunnel_urls "${healthy[@]}"
+          }
+
+          # dump_tunnel_logs: print each tunnel's recent output so a startup failure in the
+          # Actions log shows WHY each tunnel failed, not just "no healthy tunnel".
+          dump_tunnel_logs() {
+            local name log
+            echo "tunnel: ---- tunnel diagnostics ----" >&2
+            echo "tunnel: assigned URLs: $(assigned_tunnel_urls | tr '\n' ' ')" >&2
+            for name in lhr serveo pinggy cf; do
+              for log in "/tmp/tun-$name.log" "/tmp/tun-$name-sup.log"; do
+                if [ -s "$log" ]; then
+                  echo "tunnel: ---- tail of $log ----" >&2
+                  tail -n 25 "$log" >&2
+                else
+                  echo "tunnel: $log is empty/missing" >&2
+                fi
+              done
+            done
+            echo "tunnel: ---- end diagnostics ----" >&2
           }
 
           kill_tunnels() {
@@ -302,16 +341,59 @@ jobs:
             else
               echo "tunnel: cloudflared binary not found, SSH tunnels only" >&2
             fi
-            # Wait for the first healthy URL (any tunnel), up to ~60 s.
-            local i
-            for i in $(seq 1 30); do
-              if refresh_tunnel_urls >/dev/null; then
-                echo "tunnel: primary=$(cat /tmp/tunnel_url) all=$(cat /tmp/tunnel_urls)" >&2
-                return 0
+            # Wait for a usable URL, up to ~90 s (supervisors recycle a stuck attempt at
+            # 45-60 s, so 60 s could miss the retry that would have worked).
+            #
+            # v19.23: the workflow "Start tunnel" step runs BEFORE the emulator and
+            # phone_server.py (the server only starts inside run.sh after boot), so a
+            # public /health check can NEVER pass at startup -- v19.22 waited on exactly
+            # that and failed every run with "no healthy tunnel after 60s" even though
+            # the tunnels had been assigned URLs. So: if the local server is already up
+            # (watchdog restart mid-session), require a healthy public URL as before;
+            # if it is not up yet, succeed on URL assignment alone and let the watchdog
+            # health-check/promote once the server is listening.
+            local server_up=0
+            curl -s -m 3 -o /dev/null http://localhost:8080/health 2>/dev/null && server_up=1
+            local i urls first_ssh_at=0 first_cf_at=0
+            for i in $(seq 1 45); do
+              if [ "$server_up" = 1 ]; then
+                if refresh_tunnel_urls >/dev/null; then
+                  echo "tunnel: primary=$(cat /tmp/tunnel_url) all=$(cat /tmp/tunnel_urls)" >&2
+                  return 0
+                fi
+              else
+                urls=$(assigned_tunnel_urls)
+                if [ -n "$urls" ]; then
+                  # Prefer an SSH tunnel as primary (Cloudflare bot-blocks some
+                  # browsers): if localhost.run is in, go now; if another SSH tunnel
+                  # is in, give localhost.run a short grace; if only Cloudflare is
+                  # in, give the SSH tunnels a longer grace before settling.
+                  case "$urls" in
+                    *".lhr.life"*) publish_tunnel_urls $urls >/dev/null; break ;;
+                    *".serveousercontent.com"*|*".pinggy.link"*)
+                      [ "$first_ssh_at" = 0 ] && first_ssh_at=$i
+                      if [ $((i - first_ssh_at)) -ge 8 ]; then publish_tunnel_urls $urls >/dev/null; break; fi
+                      ;;
+                    *)
+                      [ "$first_cf_at" = 0 ] && first_cf_at=$i
+                      if [ $((i - first_cf_at)) -ge 15 ]; then publish_tunnel_urls $urls >/dev/null; break; fi
+                      ;;
+                  esac
+                fi
               fi
               sleep 2
             done
-            echo "tunnel: no healthy tunnel after 60s" >&2
+            if [ "$server_up" = 0 ]; then
+              # Grace period may not have elapsed by the deadline; any assigned URL wins.
+              urls=$(assigned_tunnel_urls)
+              [ -n "$urls" ] && publish_tunnel_urls $urls >/dev/null
+            fi
+            if [ "$server_up" = 0 ] && [ -s /tmp/tunnel_url ]; then
+              echo "tunnel: primary=$(cat /tmp/tunnel_url) all=$(cat /tmp/tunnel_urls) (assigned; server not up yet, watchdog will health-check)" >&2
+              return 0
+            fi
+            echo "tunnel: no usable tunnel after 90s (server_up=$server_up)" >&2
+            dump_tunnel_logs
             return 1
           }
           TUNSH
@@ -5766,6 +5848,9 @@ jobs:
           # v19.21: SSH tunnels (localhost.run/Pinggy/Serveo) are primary - Cloudflare quick
           # tunnels bot-block some external browsers and the owner cannot lift that block.
           # Cloudflare still runs as the backup link (url_alt). See runner/tunnel.sh.
+          # v19.23: this step runs before the emulator/server exist, so start_tunnels
+          # succeeds on tunnel URL assignment here; /health checks happen in the
+          # run.sh watchdog once phone_server.py is listening.
           source /tmp/tunnel.sh
           if start_tunnels ./cloudflared; then
             echo "Tunnel ready: $(cat /tmp/tunnel_url)"
