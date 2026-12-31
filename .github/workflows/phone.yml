@@ -91,8 +91,6 @@ jobs:
           MSG="${2:-}"
           MSG=$(printf '%s' "$MSG" | tr -d '"\\' | tr '\n' ' ' | head -c 300)
           URL=$(cat /tmp/tunnel_url 2>/dev/null || true)
-          URL_ALT=$(cat /tmp/tunnel_url_alt 2>/dev/null || true)
-          URLS=$(cat /tmp/tunnel_urls 2>/dev/null || true)
           rm -rf /tmp/st && mkdir -p /tmp/st && cd /tmp/st || exit 1
           git init -q
           git checkout -q -b phone-status
@@ -103,7 +101,7 @@ jobs:
           # v19.10: which renderer we asked for, what the preflight found, and what the emulator actually picked
           GPU=$(cat /tmp/gpu.json 2>/dev/null | tr -d '\n' || true)
           [ -n "$GPU" ] || GPU='null'
-          printf '{"state":"%s","url":"%s","url_alt":"%s","urls":"%s","run_id":%s,"nonce":"%s","msg":"%s","api_req":"%s","api_dev":"%s","live":%s,"gpu":%s}\n' "$STATE" "$URL" "$URL_ALT" "$URLS" "$RUN_ID" "$NONCE" "$MSG" "$REQ_API" "$DEV_API" "$LIVE" "$GPU" > status.json
+          printf '{"state":"%s","url":"%s","run_id":%s,"nonce":"%s","msg":"%s","api_req":"%s","api_dev":"%s","live":%s,"gpu":%s}\n' "$STATE" "$URL" "$RUN_ID" "$NONCE" "$MSG" "$REQ_API" "$DEV_API" "$LIVE" "$GPU" > status.json
           git add status.json
           if [ -f /tmp/shot.png ]; then cp /tmp/shot.png shot.png; git add shot.png; fi
           if [ -f /tmp/server.log ]; then tail -n 60 /tmp/server.log > server.log; git add server.log; fi
@@ -145,339 +143,6 @@ jobs:
           git -c user.name=bot -c user.email=bot@users.noreply.github.com commit -q -m "status $STATE run $RUN_ID"
           git push -q -f "https://x-access-token:${GH_PUSH_TOKEN}@github.com/${REPO}.git" phone-status
           PUB
-          cat > /tmp/tunnel.sh <<'TUNSH'
-          #!/bin/bash
-          # v19.24: supervised multi-tunnel startup, shared by the workflow "Start tunnel" step
-          # and the run.sh watchdog.
-          #
-          # Root causes of the repeated mid-session deaths (field: Serveo link died at ~7-10 min
-          # on 2026-12-28 and again 2026-12-29, watchdog/viewer never recovered access):
-          #  1. Serveo ANONYMOUS HTTP tunnels expire after 10 minutes by design (serveo.net/docs:
-          #     "An anonymous HTTP tunnel expires after 10 minutes"). It was not flakiness; the
-          #     primary link was guaranteed to die. Serveo is now last SSH choice and its
-          #     supervisor proactively rotates it at 8 minutes, before expiry.
-          #  2. Pinggy was invoked as plain "a.pinggy.io" (SSH user = runner account); the free
-          #     tier user is "free@a.pinggy.io". Pinggy free tunnels last 60 minutes, so with the
-          #     right user it is the most stable Muse-reachable primary; rotate at 55 minutes.
-          #  3. localhost.run URL parsing only accepted *.lhr.life; current docs say free domains
-          #     are also issued under *.localhost.run, so an assigned URL could be missed forever
-          #     and localhost.run never became primary. Regex now accepts both, with
-          #     "-- --output text" for machine-readable output.
-          #  4. Failover existed only in status.json/the app. A viewer already open on the dead
-          #     origin kept reloading the dead URL (502). The page now polls /api/tunnels while
-          #     alive and redirects itself to a healthy backup (token carried in the fragment).
-          #  5. Supervisors are launched in the "Start tunnel" workflow step; if the runner kills
-          #     step orphans, ssh children survive unsupervised and never reconnect. run.sh now
-          #     calls ensure_tunnels() once the server is up, relaunching supervisors inside the
-          #     long emulator step when none are alive.
-          #
-          # Why: Cloudflare quick tunnels (trycloudflare.com) are stable but bot-block some
-          # external browsers/IPs with "Your request was blocked." and the tunnel owner cannot
-          # lift that block (not their domain). Free SSH tunnels (localhost.run / Serveo /
-          # Pinggy) are reachable from those browsers but individually flaky: in the field a
-          # Serveo tunnel died mid-session (socket closed -> HTTP 502) and the session was lost.
-          #
-          # Fix: run ALL tunnels at once, each under a supervisor loop that reconnects with
-          # backoff forever, health-check every public URL through /health, and publish every
-          # working URL. Primary = first healthy SSH tunnel (localhost.run, then Serveo, then
-          # Pinggy); Cloudflare is published as an extra alternate. If the primary dies, the
-          # watchdog promotes the next healthy URL and republishes status.json, so a viewer
-          # can switch links without restarting the phone.
-          #
-          # Files written:
-          #   /tmp/tun-<name>.url   last URL seen for that tunnel (supervisor-maintained)
-          #   /tmp/tunnel_url       current primary URL (health-checked)
-          #   /tmp/tunnel_url_alt   next healthy alternate (if any)
-          #   /tmp/tunnel_urls      comma-separated list of ALL healthy URLs, primary first
-          # Auth is unchanged: the page still requires the #t=<password> login on every URL.
-
-          SSH_OPTS="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o TCPKeepAlive=yes -o ConnectTimeout=10 -o ExitOnForwardFailure=yes -o LogLevel=ERROR"
-
-          # name~url-regex~max-life-seconds(0=none)~ssh-args  (~ because regexes contain |)
-          # Preference order = longest-lived Muse-reachable first: Pinggy (60 min free),
-          # localhost.run (no documented hard cap, speed-limited), Serveo (10 min anonymous!),
-          # Cloudflare separately last (stable but bot-blocks some browsers).
-          TUN_DEFS=(
-            "pinggy~https://[a-z0-9.-]+\.pinggy\.link~3300~-p 443 -R0:localhost:8080 free@a.pinggy.io"
-            "lhr~https://[a-z0-9-]+\.(lhr\.life|localhost\.run)~0~-R 80:localhost:8080 nokey@localhost.run -- --output text"
-            "serveo~https://[a-z0-9-]+\.serveousercontent\.com~480~-R 80:localhost:8080 serveo.net"
-          )
-
-          # supervise_ssh NAME REGEX SSH_ARGS... : reconnect forever, publish URL as it appears.
-          # Runs detached; cmdline carries the marker tun-supervise-<name> for pkill.
-          supervise_ssh() {
-            local name="$1" re="$2" life="${3:-0}"; shift 3
-            local log="/tmp/tun-$name.log" urlfile="/tmp/tun-$name.url" delay=2
-            while true; do
-              : > "$log"; rm -f "$urlfile"
-              # shellcheck disable=SC2086
-              ssh $SSH_OPTS "$@" >> "$log" 2>&1 &
-              local pid=$! url="" waited=0 url_at=0
-              while kill -0 "$pid" 2>/dev/null; do
-                if [ -z "$url" ]; then
-                  url=$(grep -oiE "$re" "$log" | head -1 || true)
-                  if [ -n "$url" ]; then
-                    echo "$url" > "$urlfile"
-                    echo "tunnel: $name ready: $url" >&2
-                    delay=2; url_at=$waited
-                  fi
-                elif [ "$life" -gt 0 ] && [ $((waited - url_at)) -ge "$life" ]; then
-                  # Provider session cap approaching (Serveo 10m anonymous, Pinggy 60m free):
-                  # rotate NOW, while other tunnels still serve, instead of dying mid-stream.
-                  echo "tunnel: $name rotating before provider expiry (${life}s)" >&2
-                  kill "$pid" 2>/dev/null || true
-                  break
-                fi
-                # No URL within 45 s: this attempt is stuck, recycle it.
-                waited=$((waited + 1))
-                if [ -z "$url" ] && [ "$waited" -gt 45 ]; then
-                  echo "tunnel: $name gave no URL in 45s, recycling" >&2
-                  kill "$pid" 2>/dev/null || true
-                  break
-                fi
-                sleep 1
-              done
-              wait "$pid" 2>/dev/null
-              rm -f "$urlfile"
-              echo "tunnel: $name exited, reconnecting in ${delay}s" >&2
-              sleep "$delay"
-              delay=$((delay * 2)); [ "$delay" -gt 30 ] && delay=30
-            done
-          }
-
-          supervise_cloudflare() {
-            local bin="$1" log=/tmp/tun-cf.log urlfile=/tmp/tun-cf.url delay=2
-            while true; do
-              : > "$log"; rm -f "$urlfile"
-              "$bin" tunnel --no-autoupdate --url http://localhost:8080 >> "$log" 2>&1 &
-              local pid=$! url="" waited=0
-              while kill -0 "$pid" 2>/dev/null; do
-                if [ -z "$url" ]; then
-                  # cloudflared also logs api.trycloudflare.com (registration), which is not the tunnel
-                  url=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$log" | grep -v '^https://api\.trycloudflare\.com$' | head -1 || true)
-                  if [ -n "$url" ]; then
-                    echo "$url" > "$urlfile"
-                    echo "tunnel: cloudflare ready: $url" >&2
-                    delay=2
-                  fi
-                fi
-                waited=$((waited + 1))
-                if [ -z "$url" ] && [ "$waited" -gt 60 ]; then
-                  echo "tunnel: cloudflare gave no URL in 60s, recycling" >&2
-                  kill "$pid" 2>/dev/null || true
-                  break
-                fi
-                sleep 1
-              done
-              wait "$pid" 2>/dev/null
-              rm -f "$urlfile"
-              echo "tunnel: cloudflare exited, reconnecting in ${delay}s" >&2
-              sleep "$delay"
-              delay=$((delay * 2)); [ "$delay" -gt 30 ] && delay=30
-            done
-          }
-
-          tunnel_healthy() {
-            # Public end-to-end check: the URL must serve the phone server's /health.
-            # serveo-skip-browser-warning: Serveo shows browsers an interstitial; without the
-            # header a browser-UA check would see the warning page, not the server.
-            curl -s -m 5 -H 'serveo-skip-browser-warning: true' -o /dev/null -w '%{http_code}' "$1/health" 2>/dev/null | grep -q '^200$'
-          }
-
-          # assigned_tunnel_urls: every URL a supervisor has been assigned, preference order
-          # (Pinggy > localhost.run > Serveo > Cloudflare), one per line. No health check.
-          assigned_tunnel_urls() {
-            local def name url
-            for def in "${TUN_DEFS[@]}"; do
-              name="${def%%~*}"
-              url=$(cat "/tmp/tun-$name.url" 2>/dev/null || true)
-              [ -n "$url" ] && echo "$url"
-            done
-            url=$(cat /tmp/tun-cf.url 2>/dev/null || true)
-            [ -n "$url" ] && echo "$url"
-            return 0
-          }
-
-          # publish_tunnel_urls URL...: rewrite primary/alt/list files from the given URLs
-          # (preference order). Echoes "changed" if the primary changed.
-          publish_tunnel_urls() {
-            local old_primary old_list
-            old_primary=$(cat /tmp/tunnel_url 2>/dev/null || true)
-            old_list=$(cat /tmp/tunnel_urls 2>/dev/null || true)
-            if [ "$#" -eq 0 ]; then
-              rm -f /tmp/tunnel_url /tmp/tunnel_url_alt /tmp/tunnel_urls
-              return 1
-            fi
-            echo "$1" > /tmp/tunnel_url
-            if [ "$#" -gt 1 ]; then echo "$2" > /tmp/tunnel_url_alt; else rm -f /tmp/tunnel_url_alt; fi
-            ( IFS=,; echo "$*" ) > /tmp/tunnel_urls
-            # Republish when the backup list changes too, not only the primary: the app and
-            # the viewer failover need fresh alternates before the primary dies.
-            { [ "$1" != "$old_primary" ] || [ "$(cat /tmp/tunnel_urls)" != "$old_list" ]; } && echo changed
-            return 0
-          }
-
-          # refresh_tunnel_urls: health-check every known URL, rewrite primary/alt/list files.
-          # Returns 0 when at least one healthy URL exists. Echoes "changed" if primary changed.
-          # NOTE: only meaningful once phone_server.py is listening on localhost:8080. The
-          # workflow "Start tunnel" step runs BEFORE the emulator/server, so startup uses
-          # assigned URLs instead (see start_tunnels); the run.sh watchdog uses this.
-          refresh_tunnel_urls() {
-            # Parallel health checks: sequential 5s timeouts x 4 dead tunnels would stall the
-            # 20s watchdog loop for most of a minute exactly when failover matters.
-            local urls=() url i d
-            while IFS= read -r url; do [ -n "$url" ] && urls+=("$url"); done <<EOF
-          $(assigned_tunnel_urls)
-          EOF
-            d=$(mktemp -d)
-            local pids=()
-            for i in "${!urls[@]}"; do
-              ( tunnel_healthy "${urls[$i]}" && echo ok > "$d/$i" ) &
-              pids+=($!)
-            done
-            # Wait ONLY for the checks: bare `wait` would also wait for supervisor children
-            # of this shell and deadlock the watchdog.
-            wait "${pids[@]}" 2>/dev/null
-            local healthy=()
-            for i in "${!urls[@]}"; do [ -f "$d/$i" ] && healthy+=("${urls[$i]}"); done
-            rm -rf "$d"
-            publish_tunnel_urls "${healthy[@]}"
-          }
-
-          # dump_tunnel_logs: print each tunnel's recent output so a startup failure in the
-          # Actions log shows WHY each tunnel failed, not just "no healthy tunnel".
-          dump_tunnel_logs() {
-            local name log
-            echo "tunnel: ---- tunnel diagnostics ----" >&2
-            echo "tunnel: assigned URLs: $(assigned_tunnel_urls | tr '\n' ' ')" >&2
-            for name in pinggy lhr serveo cf; do
-              for log in "/tmp/tun-$name.log" "/tmp/tun-$name-sup.log"; do
-                if [ -s "$log" ]; then
-                  echo "tunnel: ---- tail of $log ----" >&2
-                  tail -n 25 "$log" >&2
-                else
-                  echo "tunnel: $log is empty/missing" >&2
-                fi
-              done
-            done
-            echo "tunnel: ---- end diagnostics ----" >&2
-          }
-
-          kill_tunnels() {
-            pkill -f 'tun-supervise-' 2>/dev/null || true
-            pkill -x cloudflared 2>/dev/null || true
-            pkill -f 'ssh.*(localhost\.run|pinggy\.io|serveo\.net)' 2>/dev/null || true
-            sleep 1
-            rm -f /tmp/tun-pinggy.url /tmp/tun-lhr.url /tmp/tun-serveo.url /tmp/tun-cf.url
-          }
-
-          start_tunnels() {
-            local cf_bin="${1:-./cloudflared}"
-            [ -x "$cf_bin" ] || cf_bin=$(find /home/runner/work -maxdepth 3 -name cloudflared -type f 2>/dev/null | head -1)
-            kill_tunnels
-            local def name rest re life args
-            for def in "${TUN_DEFS[@]}"; do
-              name="${def%%~*}"; rest="${def#*~}"; re="${rest%%~*}"; rest="${rest#*~}"; life="${rest%%~*}"; args="${rest#*~}"
-              # Detached supervisor; exec -a gives pkill a stable marker.
-              nohup bash -c "exec -a tun-supervise-$name bash -c 'source /tmp/tunnel.sh; supervise_ssh \"\$@\"' _ '$name' '$re' '$life' $args" \
-                >> "/tmp/tun-$name-sup.log" 2>&1 &
-            done
-            if [ -n "$cf_bin" ] && [ -x "$cf_bin" ]; then
-              nohup bash -c "exec -a tun-supervise-cf bash -c 'source /tmp/tunnel.sh; supervise_cloudflare \"\$@\"' _ '$cf_bin'" \
-                >> /tmp/tun-cf-sup.log 2>&1 &
-            else
-              echo "tunnel: cloudflared binary not found, SSH tunnels only" >&2
-            fi
-            # Wait for a usable URL, up to ~90 s (supervisors recycle a stuck attempt at
-            # 45-60 s, so 60 s could miss the retry that would have worked).
-            #
-            # v19.23: the workflow "Start tunnel" step runs BEFORE the emulator and
-            # phone_server.py (the server only starts inside run.sh after boot), so a
-            # public /health check can NEVER pass at startup -- v19.22 waited on exactly
-            # that and failed every run with "no healthy tunnel after 60s" even though
-            # the tunnels had been assigned URLs. So: if the local server is already up
-            # (watchdog restart mid-session), require a healthy public URL as before;
-            # if it is not up yet, succeed on URL assignment alone and let the watchdog
-            # health-check/promote once the server is listening.
-            local server_up=0
-            curl -s -m 3 -o /dev/null http://localhost:8080/health 2>/dev/null && server_up=1
-            local i urls first_ssh_at=0 first_cf_at=0
-            for i in $(seq 1 45); do
-              if [ "$server_up" = 1 ]; then
-                if refresh_tunnel_urls >/dev/null; then
-                  # Same preference grace as startup: do not settle for Serveo-only (10-min
-                  # expiry) or Cloudflare-only (bot-blocks some browsers) while a longer-lived
-                  # SSH tunnel is still assigning.
-                  case "$(cat /tmp/tunnel_urls)" in
-                    *".pinggy.link"*|*".lhr.life"*|*".localhost.run"*)
-                      echo "tunnel: primary=$(cat /tmp/tunnel_url) all=$(cat /tmp/tunnel_urls)" >&2; return 0 ;;
-                    *".serveousercontent.com"*)
-                      [ "$first_ssh_at" = 0 ] && first_ssh_at=$i
-                      if [ $((i - first_ssh_at)) -ge 8 ]; then
-                        echo "tunnel: primary=$(cat /tmp/tunnel_url) all=$(cat /tmp/tunnel_urls)" >&2; return 0; fi ;;
-                    *)
-                      [ "$first_cf_at" = 0 ] && first_cf_at=$i
-                      if [ $((i - first_cf_at)) -ge 15 ]; then
-                        echo "tunnel: primary=$(cat /tmp/tunnel_url) all=$(cat /tmp/tunnel_urls)" >&2; return 0; fi ;;
-                  esac
-                fi
-              else
-                urls=$(assigned_tunnel_urls)
-                if [ -n "$urls" ]; then
-                  # Prefer an SSH tunnel as primary (Cloudflare bot-blocks some
-                  # browsers): if localhost.run is in, go now; if another SSH tunnel
-                  # is in, give localhost.run a short grace; if only Cloudflare is
-                  # in, give the SSH tunnels a longer grace before settling.
-                  case "$urls" in
-                    *".pinggy.link"*|*".lhr.life"*|*".localhost.run"*) publish_tunnel_urls $urls >/dev/null; break ;;
-                    *".serveousercontent.com"*)
-                      # Serveo-only is a 10-minute link: give Pinggy/localhost.run a grace
-                      # period to appear before settling for it as primary.
-                      [ "$first_ssh_at" = 0 ] && first_ssh_at=$i
-                      if [ $((i - first_ssh_at)) -ge 8 ]; then publish_tunnel_urls $urls >/dev/null; break; fi
-                      ;;
-                    *)
-                      [ "$first_cf_at" = 0 ] && first_cf_at=$i
-                      if [ $((i - first_cf_at)) -ge 15 ]; then publish_tunnel_urls $urls >/dev/null; break; fi
-                      ;;
-                  esac
-                fi
-              fi
-              sleep 2
-            done
-            if [ "$server_up" = 0 ]; then
-              # Grace period may not have elapsed by the deadline; any assigned URL wins.
-              urls=$(assigned_tunnel_urls)
-              [ -n "$urls" ] && publish_tunnel_urls $urls >/dev/null
-            fi
-            if [ "$server_up" = 0 ] && [ -s /tmp/tunnel_url ]; then
-              echo "tunnel: primary=$(cat /tmp/tunnel_url) all=$(cat /tmp/tunnel_urls) (assigned; server not up yet, watchdog will health-check)" >&2
-              return 0
-            fi
-            echo "tunnel: no usable tunnel after 90s (server_up=$server_up)" >&2
-            dump_tunnel_logs
-            return 1
-          }
-
-          # ensure_tunnels: called by run.sh once phone_server.py is listening. Supervisors are
-          # first launched in the workflow "Start tunnel" step; if the runner reaps step orphans,
-          # the ssh children survive unsupervised and a dead tunnel never reconnects (the field
-          # failure). If no supervisor is alive here, relaunch all tunnels inside this long-lived
-          # step. If supervisors are alive, just refresh health/promotion.
-          ensure_tunnels() {
-            local cf_bin="${1:-./cloudflared}"
-            if pgrep -f 'tun-supervise-' >/dev/null 2>&1; then
-              refresh_tunnel_urls >/dev/null && return 0
-              # Supervisors alive but nothing healthy yet (server just came up): keep assigned
-              # URLs published; the watchdog keeps checking every 20s.
-              local urls; urls=$(assigned_tunnel_urls)
-              [ -n "$urls" ] && publish_tunnel_urls $urls >/dev/null
-              return 0
-            fi
-            echo "tunnel: no supervisor alive in session step, relaunching tunnels" >&2
-            start_tunnels "$cf_bin"
-          }
-          TUNSH
           cat > /tmp/phone_server.py <<'PYSRV'
           #!/usr/bin/env python3
           """Cloud Phone v8 web remote for an Android emulator/device.
@@ -1349,10 +1014,7 @@ jobs:
 
           def open_app(name, pkg=None):
               if name == "apps":
-                  try:
-                      w, h = logical_size()
-                  except Exception:
-                      w, h = dev["pw"] or 1080, dev["ph"] or 1920
+                  w, h = dev["pw"] or 1080, dev["ph"] or 1920
                   adb("shell", "input", "keyevent", "3")
                   time.sleep(0.3)
                   adb("shell", "input", "swipe", str(w // 2), str(int(h * .8)), str(w // 2), str(int(h * .2)), "250")
@@ -1372,35 +1034,12 @@ jobs:
           touch_state = {"down": None}
 
 
-          def logical_size():
-              """v19.22: adb input coordinates live in the CURRENT display orientation, while wm size
-              reports the portrait physical panel. Mapping landscape fractions onto portrait pixels is
-              what made taps land transposed (top-right opened an app on the opposite side).
-              The streamed video aspect is ground truth for what is on screen; user_rotation is fallback."""
+          def px_phys(fx, fy):
               if not dev["pw"]:
                   refresh_size()
               w, h = dev["pw"], dev["ph"]
               if not w:
                   raise RuntimeError("no screen size")
-              vw, vh = video_size()
-              landscape = None
-              if vw and vh:
-                  landscape = vw > vh
-              else:
-                  try:
-                      rot = adb("shell", "settings", "get", "system", "user_rotation", timeout=5).strip()
-                      landscape = rot in ("1", "3")
-                  except Exception:
-                      landscape = False
-              if landscape and h > w:
-                  return h, w
-              if not landscape and w > h:
-                  return h, w
-              return w, h
-
-
-          def px_phys(fx, fy):
-              w, h = logical_size()
               fx = min(max(float(fx), 0.0), 1.0)
               fy = min(max(float(fy), 0.0), 1.0)
               return str(min(w - 1, round(fx * w))), str(min(h - 1, round(fy * h)))
@@ -3328,9 +2967,7 @@ jobs:
                   u = urlparse(self.path)
                   qs = parse_qs(u.query)
                   if u.path == "/health":
-                      # ACAO: the viewer page on a dying tunnel origin probes backup origins'
-                      # /health cross-origin before redirecting itself there (v19.24 failover).
-                      return self.send(200, b"ok", extra={"Access-Control-Allow-Origin": "*"})
+                      return self.send(200, b"ok")
                   if u.path == "/api/whoami":
                       return self.send(200 if self.authed(qs) else 401, b"ok" if self.authed(qs) else b"unauthorized")
                   page_open = u.path in ("/", "/index.html")  # the page itself holds no secret; it logs in with the password from the URL fragment
@@ -3351,23 +2988,6 @@ jobs:
                           return self.send(200, gzip.compress(body, 6), "text/html; charset=utf-8", extra)
                       return self.send(200, body, "text/html; charset=utf-8", extra)
                   touch_active()
-                  if u.path == "/api/tunnels":
-                      # v19.24: current tunnel URLs for viewer-side failover. The page polls this
-                      # while alive so that when its own origin dies (e.g. Serveo 10-min expiry)
-                      # it already knows healthy backups to redirect to. Authed like other APIs.
-                      urls = []
-                      try:
-                          urls = [x.strip() for x in open("/tmp/tunnel_urls").read().split(",") if x.strip()]
-                      except Exception:
-                          pass
-                      for name in ("pinggy", "lhr", "serveo", "cf"):
-                          try:
-                              u2 = open("/tmp/tun-%s.url" % name).read().strip()
-                              if u2 and u2 not in urls:
-                                  urls.append(u2)
-                          except Exception:
-                              pass
-                      return self.send(200, json.dumps({"urls": urls}).encode(), "application/json")
                   if u.path == "/api/speed":
                       try:
                           return self.send(200, speed_bytes(qs.get("bytes", ["300000"])[0]), "application/octet-stream")
@@ -3528,7 +3148,7 @@ jobs:
           html,body{margin:0;height:100%;height:100dvh;-webkit-text-size-adjust:100%;-webkit-tap-highlight-color:transparent;touch-action:none;background:#111;color:#ddd;font-family:sans-serif;overflow:hidden;overscroll-behavior:none}
           #wrap{display:flex;flex-direction:column;height:100%}
           #scr{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;position:relative}
-          #cv,#cv2,#img,#vid{width:auto;height:auto;max-width:100%;max-height:100%;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-user-drag:none;background:#000}
+          #cv,#cv2,#img{max-width:100%;max-height:100%;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-user-drag:none;background:#000}
           .row{display:flex;gap:6px;padding:5px 6px;background:#222}
           .row button{flex:1;padding:11px 0;font-size:15px;border:0;border-radius:8px;background:#444;color:#fff}
           .row.apps button{background:#335;font-size:13px;padding:9px 0}
@@ -3554,7 +3174,7 @@ jobs:
           #kb button{flex:1;min-width:0;padding:10px 0;font-size:17px;border:0;border-radius:6px;background:#555;color:#fff}
           #kb button.fn{background:#357;font-size:13px}
           #tools pre{font-size:11px;white-space:pre-wrap;background:#111;color:#cfc;padding:6px;border-radius:6px;max-height:30vh;overflow:auto}
-          </style></head><body><div id=wrap><div id=scr><canvas id=cv width=360 height=640></canvas><video id=vid muted playsinline autoplay style="display:none;object-fit:contain;background:#000;touch-action:none"></video><canvas id=cv2 width=360 height=640 style="display:none"></canvas><img id=img alt="" draggable=false style="display:none">
+          </style></head><body><div id=wrap><div id=scr><canvas id=cv width=360 height=640></canvas><video id=vid muted playsinline autoplay style="display:none;width:100%;height:100%;object-fit:contain;background:#000"></video><canvas id=cv2 width=360 height=640 style="display:none"></canvas><img id=img alt="" draggable=false style="display:none">
           <div id=st>starting...</div><button id=mode>...</button></div>
           <div class="row q" id=qrow><button data-p=auto>Auto</button><button data-p=ultra>Ultra</button><button data-p=min>Min</button><button data-p=low>Low</button><button data-p=med>Medium</button><button data-p=high>High</button><button id=statbtn style="flex:.7">Stats</button><button id=toolsbtn style="flex:.8">Tools</button></div>
           <div class=row><button data-k=back>&#9664;</button><button data-k=home>&#9679;</button><button data-k=recents>&#9632;</button><button data-k=del>&#9003;</button><button data-k=power>&#9211;</button></div>
@@ -3590,32 +3210,10 @@ jobs:
            const lq=new URLSearchParams(location.search).get('t');if(lq)T=T||lq;}
           try{history.replaceState(null,'',location.pathname);}catch(e){}
           const q='';
-          // v19.24 tunnel failover: free tunnels die on provider timers (Serveo anonymous = 10 min,
-          // Pinggy free = 60 min). While alive, poll the server for the current tunnel list; when
-          // this origin's socket dies and same-origin reconnects fail, probe backups' /health
-          // (CORS-enabled) and redirect there, carrying the password in the fragment as usual.
-          let altUrls=[],failoverBusy=false;
-          async function pollTunnels(){try{const r=await fetch('api/tunnels',{cache:'no-store'});if(r.ok){const j=await r.json();if(j&&j.urls)altUrls=j.urls;}}catch(e){}}
-          setInterval(pollTunnels,15000);
-          async function tryFailover(){
-            if(failoverBusy)return;failoverBusy=true;
-            try{
-              for(const u of altUrls){
-                let origin;try{origin=new URL(u).origin;}catch(e){continue;}
-                if(origin===location.origin)continue;
-                try{
-                  const ac=new AbortController();setTimeout(()=>ac.abort(),4000);
-                  const r=await fetch(origin+'/health',{cache:'no-store',signal:ac.signal,headers:{'serveo-skip-browser-warning':'true'}});
-                  if(r.ok){wcErr='tunnel died - switching to backup link';location.href=origin+'/?wc=1#t='+encodeURIComponent(T);return;}
-                }catch(e){}
-              }
-            }finally{failoverBusy=false;}
-          }
-
           async function login(){
-            if(T){const r=await fetch('api/login',{method:'POST',body:JSON.stringify({t:T}),headers:{'Content-Type':'application/json'}});if(r.ok){return true;}}  // v19.24: keep T in memory only, for tunnel failover redirect
+            if(T){const r=await fetch('api/login',{method:'POST',body:JSON.stringify({t:T}),headers:{'Content-Type':'application/json'}});if(r.ok){T='';return true;}}
             try{const w=await fetch('api/whoami',{cache:'no-store'});if(w.ok)return true;}catch(e){}
-            for(let i=0;i<3;i++){const p=prompt('Phone password');if(!p)break;const r=await fetch('api/login',{method:'POST',body:JSON.stringify({t:p}),headers:{'Content-Type':'application/json'}});if(r.ok){T=p;return true;}}
+            for(let i=0;i<3;i++){const p=prompt('Phone password');if(!p)break;const r=await fetch('api/login',{method:'POST',body:JSON.stringify({t:p}),headers:{'Content-Type':'application/json'}});if(r.ok)return true;}
             return false;
           }
           const cv2=document.getElementById('cv2');
@@ -4018,7 +3616,7 @@ jobs:
           // ---------------------------------------------------------------- v19.21: direct WebCodecs viewer
           // Self-contained on purpose: the hub's H.264 over the existing WebSocket, Annex-B parsed here, SPS/PPS taken in-band,
           // VideoDecoder fed timestamped chunks, drawn straight to the canvas. No ffmpeg, no remux, no fragment policy.
-          let wcWs=null,wcDec=null,wcWant=false,wcRetry=0,wcRetryT=null,wcSps=null,wcPps=null,wcDrawn=0,wcOut=0,wcFirst=null,wcT0=0,wcErr='',wcTs=0,wcTimer=null,wcKey=false,wcNoPic=null;
+          let wcWs=null,wcDec=null,wcSps=null,wcPps=null,wcDrawn=0,wcOut=0,wcFirst=null,wcT0=0,wcErr='',wcTs=0,wcTimer=null,wcKey=false,wcNoPic=null;
           let wcErrs=0,wcNal='',wcPing=null,wcLastAt=0;
                     let wcPending=null,wcPendingAt=0,wcPaintRaf=0,wcFrameAge=0,wcDropped=0,wcKeyAsk=false,wcMarks=[];   // v19.42: newest-frame-only paint   // v19.22: error count and the NAL types of the chunk that threw
           function wcReset(why){
@@ -4031,7 +3629,6 @@ jobs:
             if(why)wcErr=why;
           }
           function wcStop(){
-            wcWant=false;clearTimeout(wcRetryT);wcRetryT=null;
             clearInterval(wcTimer);wcTimer=null;clearInterval(wcPing);wcPing=null;clearTimeout(wcNoPic);wcNoPic=null;
             try{if(wcWs)wcWs.close();}catch(e){}wcWs=null;
             try{if(wcDec)wcDec.close();}catch(e){}wcDec=null;
@@ -4073,7 +3670,7 @@ jobs:
             try{startMode('h264');setTimeout(()=>autoSpeed(false),4000);}catch(e){}
           }
           async function wcStart(){
-            wcStop();wcWant=true;activeEl=cv;
+            wcStop();
             if(!WC_CAP){wcNoPicFallback('this browser has no WebCodecs');return;}          // v19.31
             try{
               const sup=await VideoDecoder.isConfigSupported({codec:'avc1.42E01E',optimizeForLatency:true});   // v19.31
@@ -4129,7 +3726,7 @@ jobs:
                     output:f=>{
                       wcDrawn++;wcLastAt=performance.now();
                       clearTimeout(wcNoPic);wcNoPic=null;   // v19.31: a picture arrived, the fallback is not needed
-                      if(wcFirst==null){wcFirst=Math.round(performance.now()-wcT0);wcRetry=0;}
+                      if(wcFirst==null)wcFirst=Math.round(performance.now()-wcT0);
                       // v19.42: keep only the NEWEST decoded frame and paint it on the next animation frame. Drawing every frame
                       // in arrival order is what put the picture a minute or two behind the phone: on a link that delivers in
                       // bursts the whole backlog was drawn instead of being skipped.
@@ -4175,12 +3772,7 @@ jobs:
               try{wcDec.decode(new EncodedVideoChunk({type:key?'key':'delta',timestamp:wcTs,data:smp}));}
               catch(e){wcErrs++;wcErr='nals['+wcNal+'] '+e;}
             };
-            wcWs.onclose=()=>{if(mode!=='wc'||!wcWant)return;wcErr='socket closed - reconnecting';
-              // Same-origin reconnect first (brief blips); after 2 failures this origin is
-              // probably a dead/expired tunnel, so fail over to a healthy backup origin.
-              if(wcRetry>=2)tryFailover();
-              const wait=Math.min(8000,800*Math.pow(2,wcRetry++));
-              clearTimeout(wcRetryT);wcRetryT=setTimeout(()=>{if(wcWant&&mode==='wc')wcStart();},wait);};
+            wcWs.onclose=()=>{if(mode==='wc')wcErr=wcErr||'socket closed';};
             wcTimer=setInterval(wcStatus,500);
             clearTimeout(wcNoPic);wcNoPic=setTimeout(()=>wcNoPicFallback(wcErr||'no frames'),6000);   // v19.31
             wcStatus();
@@ -4398,25 +3990,18 @@ jobs:
 
           // ---------- input
           function post(p,d){return fetch(p+'?'+q,{method:'POST',body:JSON.stringify(d),headers:{'Content-Type':'application/json'}}).catch(()=>{});}
-          function wsMode(){return mode==='h264'||mode==='live'||mode==='wc';}
-          function curWs(){return mode==='wc'?wcWs:ws;}
+          function wsMode(){return mode==='h264'||mode==='live';}
           function send(d,httpPath){
-            const w=curWs();
-            if(wsMode()&&w&&w.readyState===1)w.send(JSON.stringify(d));
+            if(wsMode()&&ws&&ws.readyState===1)ws.send(JSON.stringify(d));
             else if(httpPath)post(httpPath,d.http||d);
           }
-          function frac(e){const el=activeEl,r=el.getBoundingClientRect();
-            const iw=el.videoWidth||el.naturalWidth||el.width||r.width, ih=el.videoHeight||el.naturalHeight||el.height||r.height;
-            let w=r.width,h=r.height,x0=r.left,y0=r.top;
-            if(iw>0&&ih>0){const sc=Math.min(r.width/iw,r.height/ih);w=iw*sc;h=ih*sc;x0=r.left+(r.width-w)/2;y0=r.top+(r.height-h)/2;}
-            return [Math.min(1,Math.max(0,(e.clientX-x0)/w)),Math.min(1,Math.max(0,(e.clientY-y0)/h))];}
+          function frac(e){const r=activeEl.getBoundingClientRect();return [Math.min(1,Math.max(0,(e.clientX-r.left)/r.width)),Math.min(1,Math.max(0,(e.clientY-r.top)/r.height))];}
           let down=null,lastMove=0;
           const ptrs=new Map();
           function touchBin(a,e,idx){ // 10 bytes: action u8, x u16, y u16, w u16, h u16, finger u8 (much smaller than JSON on a weak link)
-            const w=curWs();if(!w||w.readyState!==1)return;const [x,y]=frac(e);const b=new DataView(new ArrayBuffer(10));b.setUint8(9,idx||0);
-            const vw=activeEl.videoWidth||activeEl.naturalWidth||activeEl.width||cv.width, vh=activeEl.videoHeight||activeEl.naturalHeight||activeEl.height||cv.height;
-            b.setUint8(0,a);b.setUint16(1,Math.round(x*65535));b.setUint16(3,Math.round(y*65535));b.setUint16(5,vw);b.setUint16(7,vh);w.send(b.buffer);}
-          for(const el of [cv,cv2,img,vid]){
+            if(!ws||ws.readyState!==1)return;const [x,y]=frac(e);const b=new DataView(new ArrayBuffer(10));b.setUint8(9,idx||0);
+            b.setUint8(0,a);b.setUint16(1,Math.round(x*65535));b.setUint16(3,Math.round(y*65535));b.setUint16(5,activeEl.width||cv.width);b.setUint16(7,activeEl.height||cv.height);ws.send(b.buffer);}
+          for(const el of [cv,cv2,img]){
             el.addEventListener('pointerdown',e=>{e.preventDefault();el.setPointerCapture(e.pointerId);
               if(wsMode()){if(ptrs.size>=2)return;const idx=[...ptrs.values()].includes(0)?1:0;ptrs.set(e.pointerId,idx);touchBin(0,e,idx);}
               else{const [x,y]=frac(e);down={x,y,cx:e.clientX,cy:e.clientY,t:Date.now()};}});
@@ -4524,7 +4109,7 @@ jobs:
             tmsg(msg);const stt=document.getElementById('st');if(stt)stt.textContent=msg;}
           document.getElementById('remeasure').onclick=()=>autoSpeed(true);
           const forced=forcedMode;
-          login().then(ok=>{pollTunnels();if(!ok){st.textContent='Wrong password. Open the link from the app again.';return;}
+          login().then(ok=>{if(!ok){st.textContent='Wrong password. Open the link from the app again.';return;}
             // v19.9: H.264 is the default when the browser can decode it; images are a fallback, not the starting point
             let pm='h264';try{pm=localStorage.getItem('cp_mode')||pm;}catch(e){}
             if(!MODES.some(m=>m[0]===pm))pm='h264';
@@ -5563,14 +5148,6 @@ jobs:
             sleep 1
           done
           echo "status: $(echo "$S" | head -c 300)"
-          # v19.24: supervisors were launched in the earlier "Start tunnel" step; if the runner
-          # reaped them at step end, relaunch inside this step so dead tunnels reconnect during
-          # the session instead of the link dying for good (Serveo 10-min expiry included).
-          CF_BIN_EARLY=$(ls "${GITHUB_WORKSPACE:-.}/cloudflared" 2>/dev/null || find /home/runner/work -maxdepth 3 -name cloudflared -type f 2>/dev/null | head -1)
-          # shellcheck disable=SC1091
-          source /tmp/tunnel.sh
-          ensure_tunnels "$CF_BIN_EARLY" || echo "tunnel: ensure_tunnels failed, watchdog will retry"
-          echo "tunnel: primary=$(cat /tmp/tunnel_url 2>/dev/null) all=$(cat /tmp/tunnel_urls 2>/dev/null)"
           adb exec-out screencap -p > /tmp/shot.png || true
           cat /tmp/scrcpy.log 2>/dev/null | tail -20 || true
           tail -n 30 /tmp/server.log || true
@@ -5626,13 +5203,22 @@ jobs:
             return 1
           }
           restart_tunnel() {
-            # v19.22: tunnels are supervised individually and reconnect on their own; a full restart
-            # is only the last resort when NO tunnel is healthy.
-            echo "tunnel watchdog: restarting all tunnels"
-            # shellcheck disable=SC1091
-            source /tmp/tunnel.sh
-            if start_tunnels "$CF_BIN"; then
-              echo "tunnel watchdog: new url $(cat /tmp/tunnel_url)"
+            # new quick tunnel; the URL changes, so publish it and the app switches to it
+            [ -n "$CF_BIN" ] || { echo "tunnel watchdog: cloudflared binary not found"; return 1; }
+            echo "tunnel watchdog: restarting cloudflared"
+            pkill -x cloudflared 2>/dev/null || true
+            sleep 2
+            : > /tmp/cf-attempt.log
+            nohup "$CF_BIN" tunnel --no-autoupdate --url http://localhost:8080 > /tmp/cf-attempt.log 2>&1 &
+            for i in $(seq 1 45); do
+              # v15.4: match only the real quick-tunnel URL; cloudflared also logs api.trycloudflare.com (registration), which is not the tunnel
+              NEWURL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cf-attempt.log | grep -v '^https://api\.trycloudflare\.com$' | head -1 || true)
+              [ -n "$NEWURL" ] && break
+              sleep 1
+            done
+            if [ -n "$NEWURL" ]; then
+              echo "$NEWURL" > /tmp/tunnel_url
+              echo "tunnel watchdog: new url $NEWURL"
               bash /tmp/publish.sh ready "Tunnel was restarted, new link" || true
               return 0
             fi
@@ -5672,28 +5258,23 @@ jobs:
                 break
               fi
             fi
-            if [ $((NOW - TUN_CHECK)) -ge 20 ]; then
+            if [ $((NOW - TUN_CHECK)) -ge 45 ]; then
               TUN_CHECK=$NOW
-              # v19.22: health-check ALL tunnels through their public /health. Supervisors reconnect
-              # dead tunnels by themselves; here we only promote the next healthy URL to primary and
-              # republish, so viewers can switch links instead of losing the session. A full restart
-              # happens only when nothing is healthy for 3 checks in a row (~1 min).
-              # shellcheck disable=SC1091
-              source /tmp/tunnel.sh
-              CHANGED=$(refresh_tunnel_urls) && TUN_OK=1 || TUN_OK=0
-              if [ "$TUN_OK" = 1 ]; then
+              TURL=$(cat /tmp/tunnel_url 2>/dev/null || true)
+              # v15.4: a healthy tunnel is never restarted. cloudflared dead -> restart at once.
+              # Public /health can fail briefly at the Cloudflare edge while the tunnel is fine, so only
+              # restart after 3 failed checks in a row (~2 min), and never when we have no URL at all.
+              if ! pgrep -x cloudflared >/dev/null 2>&1; then
+                TUN_FAILS=3
+              elif [ -z "$TURL" ]; then
                 TUN_FAILS=0
-                if [ "$CHANGED" = changed ]; then
-                  echo "tunnel watchdog: primary is now $(cat /tmp/tunnel_url) (all: $(cat /tmp/tunnel_urls))"
-                  bash /tmp/publish.sh ready "Tunnel changed, new link" || true
-                fi
+              elif curl -s -m 10 -o /dev/null -w '%{http_code}' "$TURL/health" 2>/dev/null | grep -q '^200$'; then
+                TUN_FAILS=0
               else
                 TUN_FAILS=$((TUN_FAILS + 1))
-                echo "tunnel watchdog: no healthy tunnel (check $TUN_FAILS)"
-                dump_tunnel_logs
-                if [ "$TUN_FAILS" -ge 3 ]; then
-                  restart_tunnel && TUN_FAILS=0 || TUN_FAILS=1
-                fi
+              fi
+              if [ "$TUN_FAILS" -ge 3 ]; then
+                restart_tunnel && TUN_FAILS=0 || TUN_FAILS=1
               fi
             fi
             if [ $((NOW - LAST)) -ge 90 ]; then
@@ -5942,7 +5523,7 @@ jobs:
           if __name__ == "__main__":
               main()
           CFGPY
-          chmod +x /tmp/publish.sh /tmp/tunnel.sh /tmp/run.sh /tmp/save_phone.sh /tmp/restore_dl.sh
+          chmod +x /tmp/publish.sh /tmp/run.sh /tmp/save_phone.sh /tmp/restore_dl.sh
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -5977,20 +5558,45 @@ jobs:
           sha256sum /tmp/scrcpy-server.jar || true
       - name: Start tunnel
         run: |
-          # v19.21: SSH tunnels (localhost.run/Pinggy/Serveo) are primary - Cloudflare quick
-          # tunnels bot-block some external browsers and the owner cannot lift that block.
-          # Cloudflare still runs as the backup link (url_alt). See runner/tunnel.sh.
-          # v19.23: this step runs before the emulator/server exist, so start_tunnels
-          # succeeds on tunnel URL assignment here; /health checks happen in the
-          # run.sh watchdog once phone_server.py is listening.
-          source /tmp/tunnel.sh
-          if start_tunnels ./cloudflared; then
-            echo "Tunnel ready: $(cat /tmp/tunnel_url)"
-            exit 0
-          fi
-          echo "FAIL_MSG=No tunnel could be started (SSH tunnels and Cloudflare all failed). Check the tunnel logs." >> "$GITHUB_ENV"
-          echo "No tunnel could be started (SSH tunnels and Cloudflare all failed)." > /tmp/fail_msg
-          bash /tmp/publish.sh failed "$(cat /tmp/fail_msg)" || true
+          URL=""
+          : > /tmp/cf.log
+          for ATTEMPT in 1 2 3; do
+            echo "Starting Cloudflare quick tunnel (attempt $ATTEMPT/3)..."
+            pkill -x cloudflared 2>/dev/null || true
+            for i in $(seq 1 5); do
+              pgrep -x cloudflared >/dev/null || break
+              sleep 1
+            done
+            ATTEMPT_LOG=/tmp/cf-attempt.log
+            : > "$ATTEMPT_LOG"
+            nohup ./cloudflared tunnel --no-autoupdate --url http://localhost:8080 > "$ATTEMPT_LOG" 2>&1 &
+            CF_PID=$!
+            for i in $(seq 1 45); do
+              # v15.4: match only the real quick-tunnel URL; cloudflared also logs api.trycloudflare.com (registration), which is not the tunnel
+              URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$ATTEMPT_LOG" | grep -v '^https://api\.trycloudflare\.com$' | head -1 || true)
+              if [ -n "$URL" ]; then break; fi
+              if ! kill -0 "$CF_PID" 2>/dev/null; then break; fi
+              sleep 1
+            done
+            {
+              echo "--- cloudflared attempt $ATTEMPT/3 ---"
+              cat "$ATTEMPT_LOG"
+            } >> /tmp/cf.log
+            if [ -n "$URL" ]; then
+              echo "$URL" > /tmp/tunnel_url
+              echo "Cloudflare tunnel ready on attempt $ATTEMPT: $URL"
+              exit 0
+            fi
+            echo "Cloudflare quick tunnel attempt $ATTEMPT did not provide a URL."
+            pkill -x cloudflared 2>/dev/null || true
+            sleep 8
+          done
+          rm -f /tmp/tunnel_url
+          FAIL_MSG="Cloudflare tunnel failed after 3 attempts. Check the cloudflared log for details."
+          echo "$FAIL_MSG" > /tmp/fail_msg
+          echo "Tunnel startup failed. Last cloudflared output:"
+          tail -n 40 /tmp/cf.log || true
+          bash /tmp/publish.sh failed "$FAIL_MSG" || true
           exit 1
       - name: Publish booting status
         run: bash /tmp/publish.sh booting
