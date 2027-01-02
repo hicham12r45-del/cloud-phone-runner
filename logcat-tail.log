@@ -1,0 +1,400 @@
+01-02 14:57:00.001  1530  1834 I AiAiEcho: Ranked targets strategy: SORT, count: 0, ranking metadata:  [CONTEXT ratelimit_period="10 SECONDS" ]
+01-02 14:57:00.001  1530  1834 I AiAiEcho: #remoteViewsTwiddler: feature disabled.
+01-02 14:57:00.001  1530  1834 I AiAiEcho: Predicting[0]:  [CONTEXT sampling_count=5 ]
+01-02 14:57:00.001  1530  1834 I AiAiEcho: EchoTargets: 
+01-02 14:57:00.001  1530  1834 I AiAiEcho: Filtered by AiAi flag check: 
+01-02 14:57:00.001  1530  1834 I AiAiEcho: [CONTEXT ratelimit_period="10 SECONDS" ]
+01-02 14:57:00.002  1530  1834 I AiAiEcho: Ranked targets strategy: SORT, count: 0, ranking metadata:  [CONTEXT ratelimit_period="10 SECONDS" ]
+01-02 14:57:00.002  1530  1834 I AiAiEcho: #remoteViewsTwiddler: feature disabled.
+01-02 14:57:00.002  1530  1834 I AiAiEcho: #postPredictionTargets: Sending updates to UISurface lockscreen with targets# 0 (types=[])
+01-02 14:57:00.002  1530  1834 I AiAiEcho: #postPredictionTargets: Sending updates to UISurface home with targets# 0 (types=[])
+01-02 14:57:00.003  1184  1184 D SsBaseTemplateCard: No text view can be set up
+01-02 14:57:00.003  1184  1184 D SsBaseTemplateCard: Passed-in item info is null
+01-02 14:57:00.003  1184  1184 D SsBaseTemplateCard: Passed-in item info is null
+01-02 14:57:00.003  1184  1184 D SsBaseTemplateCard: Passed-in item info is null
+01-02 14:57:00.003  1184  1184 I SsBaseTemplateCard: Secondary card pane is null
+01-02 14:57:00.010   878   878 W PageIndicator: Total number of pages invalid: 0. Assuming 1 page.
+01-02 14:57:00.016  1184  1618 D EGL_emulation: app_time_stats: avg=60003.09ms min=60003.09ms max=60003.09ms count=1
+01-02 14:57:00.025   878  1054 D EGL_emulation: app_time_stats: avg=9651.64ms min=9651.64ms max=9651.64ms count=1
+01-02 14:57:07.068   485   876 D BufferPoolAccessor2.0: bufferpool2 0x7fb3f0eb6a38 : 1(524288 size) total buffers - 0(0 size) used buffers - 4784/4875 (recycle/alloc) - 125/4875 (fetch/transfer)
+01-02 14:57:07.068   485   876 D BufferPoolAccessor2.0: evictor expired: 1, evicted: 1
+01-02 14:57:11.293  7869  7869 D BoundBrokerSvc: onUnbind: Intent { act=com.google.android.gms.safetynet.service.START pkg=com.google.android.gms }
+01-02 14:57:20.373   878  1054 D EGL_emulation: app_time_stats: avg=20348.09ms min=20348.09ms max=20348.09ms count=1
+01-02 14:57:20.419   485 11475 D BufferPoolAccessor2.0: bufferpool2 0x7fb3f0eb6a38 : 1(524288 size) total buffers - 1(524288 size) used buffers - 4784/4876 (recycle/alloc) - 125/4875 (fetch/transfer)
+01-02 14:57:21.944   539   798 W IPCThreadState: Sending oneway calls to frozen process.
+01-02 14:57:21.944   539   798 W IPCThreadState: Sending oneway calls to frozen process.
+01-02 14:57:21.944  4533  4607 I BugleRcsEngine: handleMessage processing message:[NOTIFY_UPTIME_IGNORE_STATE_CHANGED] with [non-null]:RcsEngineImpl reference [CONTEXT log_prefix="RcsEngineImpl[DUAL_REG]:[9f38e5a8-7406]>Handler" thread_id=59 ]
+01-02 14:57:21.944  4533  4608 I BugleRcsEngine: Connected state: [1], networkType: [WIFI] [CONTEXT thread_id=60 ]
+01-02 14:57:21.945   539   798 W IPCThreadState: Sending oneway calls to frozen process.
+01-02 14:57:21.945   539   798 W IPCThreadState: Sending oneway calls to frozen process.
+01-02 14:57:21.946  7869  8640 I NearbyMediums: Wifi changed new SSID: [REDACTED]
+01-02 14:57:21.947  7869  8640 I NearbyMediums: WifiLanConnectivityInfo is not changed, skip notify.
+01-02 14:57:21.947  7869  7974 I NullBinder: NullBinder for android.net.action.RECOMMEND_NETWORKS triggering remote TransactionTooLargeException due to Service without Chimera impl, calling uid: 1000, calling pid: 0
+01-02 14:57:21.947  7869  7974 W gle.android.gms: Large reply transaction of 1056768 bytes, interface descriptor , code 1
+01-02 14:57:21.948  4533  4607 I BugleRcsEngine: No RCS Configuration was found in Bugle for simID: redacted-pii:sim_id[chars:20,last3:897] [CONTEXT log_prefix="ProvisioningEngineDataRetriever" thread_id=59 ]
+01-02 14:57:22.446  7869  8640 I NearbySharing: Network state changed: NetworkState(isRestricted=false, isOnline=true, isCongested=false, isMetered=false, isWifiConnected=true)
+01-02 14:57:26.262  7869  7869 D BoundBrokerSvc: onBind: Intent { act=com.google.android.gms.safetynet.service.START pkg=com.google.android.gms }
+01-02 14:57:26.262  7869  7869 D BoundBrokerSvc: Loading bound service for intent: Intent { act=com.google.android.gms.safetynet.service.START pkg=com.google.android.gms }
+01-02 14:57:26.744 18513 18513 W BpBinder: Linking to death on android.gui.ISurfaceComposer but there are no threads (yet?) listening to incoming transactions. See ProcessState::startThreadPool and ProcessState::setThreadPoolMaxThreadCount. Generally you should setup the binder threadpool before other initialization steps.
+01-02 14:57:26.744 18513 18513 W ProcessState: Extra binder thread started, but 0 threads requested. Do not use *startThreadPool when zero threads are requested.
+01-02 14:57:26.753   138   138 I hwservicemanager: getTransport: Cannot find entry android.hardware.graphics.mapper@4.0::IMapper/default in either framework or device VINTF manifest.
+01-02 14:57:26.754 18513 18514 I Gralloc4: mapper 4.x is not supported
+01-02 14:57:27.420   485   876 D BufferPoolAccessor2.0: bufferpool2 0x7fb3f0eb6a38 : 1(524288 size) total buffers - 0(0 size) used buffers - 4794/4886 (recycle/alloc) - 126/4886 (fetch/transfer)
+01-02 14:57:27.420   485   876 D BufferPoolAccessor2.0: evictor expired: 1, evicted: 1
+01-02 14:57:27.576  7869  7927 W Settings: Setting airplane_mode_on has moved from android.provider.Settings.System to android.provider.Settings.Global, returning read-only value.
+01-02 14:57:27.578  7869 18471 W SystemServiceRegistry: No service published for: wifirtt
+01-02 14:57:28.364   539   970 D WifiNl80211Manager: Scan result ready event
+01-02 14:57:28.364   539   970 D WifiNative: Scan result ready event
+01-02 14:57:28.366   539   791 I HalDevMgr: bestIfaceCreationProposal is null, requestIface=STA, existingIface=[name=wlan0 type=STA]
+01-02 14:57:28.367  7869 18471 I FrewleTileCacheManagerV: (REDACTED) Fetched %d AP models from cache
+01-02 14:57:28.369  7869  7869 D BoundBrokerSvc: onBind: Intent { act=com.google.android.gms.auth.service.START pkg=com.google.android.gms }
+01-02 14:57:28.369  7869  7869 D BoundBrokerSvc: Loading bound service for intent: Intent { act=com.google.android.gms.auth.service.START pkg=com.google.android.gms }
+01-02 14:57:28.371  7869 18428 W Auth    : [DeviceKeyStore] Cannot load key: Device key file not found. [CONTEXT service_id=343 ]
+01-02 14:57:28.386  6669  6912 W libc    : Access denied finding property "persist.adb.tls_server.enable"
+01-02 14:57:28.386  6669  6912 W libc    : Access denied finding property "service.adb.tls.port"
+01-02 14:57:28.381  6669  6669 W binder:6669_5: type=1400 audit(0.0:473): avc:  denied  { read } for  name="u:object_r:system_adbd_prop:s0" dev="tmpfs" ino=314 scontext=u:r:gmscore_app:s0:c512,c768 tcontext=u:object_r:system_adbd_prop:s0 tclass=file permissive=0 app=com.google.android.gms
+01-02 14:57:28.381  6669  6669 W binder:6669_5: type=1400 audit(0.0:474): avc:  denied  { read } for  name="u:object_r:adbd_prop:s0" dev="tmpfs" ino=59 scontext=u:r:gmscore_app:s0:c512,c768 tcontext=u:object_r:adbd_prop:s0 tclass=file permissive=0 app=com.google.android.gms
+01-02 14:57:28.393  6669  6912 D TrafficStats: tagSocket(94) with statsTag=0x1809, statsUid=-1
+01-02 14:57:28.396   539   970 D FileUtils: Rounded bytes from 3122167808 to 4000000000
+01-02 14:57:28.402  7869 18428 W GmsUrlRequestImpl: [https://android.googleapis.com/auth/devicekey] Content-Type header is overwritten.
+01-02 14:57:28.447  7869  7964 D TrafficStats: tagSocket(92) with statsTag=0x4000401, statsUid=10145
+01-02 14:57:28.487  7869 18428 W Auth    : [AppCertManager] Exception while requesting key: [CONTEXT service_id=343 ]
+01-02 14:57:28.487  7869 18428 W Auth    : java.util.concurrent.ExecutionException: duvg: Parsing Exception
+01-02 14:57:28.487  7869 18428 W Auth    : 	at ivca.k(:com.google.android.gms@264934038@26.49.34 (260800-1044288524):21)
+01-02 14:57:28.487  7869 18428 W Auth    : 	at ivci.u(:com.google.android.gms@264934038@26.49.34 (260800-1044288524):73)
+01-02 14:57:28.487  7869 18428 W Auth    : 	at atai.b(:com.google.android.gms@264934038@26.49.34 (260800-1044288524):402)
+01-02 14:57:28.487  7869 18428 W Auth    : 	at atag.a(:com.google.android.gms@264934038@26.49.34 (260800-1044288524):59)
+01-02 14:57:28.487  7869 18428 W Auth    : 	at atac.a(:com.google.android.gms@264934038@26.49.34 (260800-1044288524):3)
+01-02 14:57:28.487  7869 18428 W Auth    : 	at atae.a(:com.google.android.gms@264934038@26.49.34 (260800-1044288524):56)
+01-02 14:57:28.487  7869 18428 W Auth    : 	at atae.b(:com.google.android.gms@264934038@26.49.34 (260800-1044288524):17)
+01-02 14:57:28.487  7869 18428 W Auth    : 	at asxo.f(:com.google.android.gms@264934038@26.49.34 (260800-1044288524):10)
+01-02 14:57:28.487  7869 18428 W Auth    : 	at dtkt.fz(:com.google.android.gms@264934038@26.49.34 (260800-1044288524):1)
+01-02 14:57:28.487  7869 18428 W Auth    : 	at dtle.run(:com.google.android.gms@264934038@26.49.34 (260800-1044288524):103)
+01-02 14:57:28.487  7869 18428 W Auth    : 	at imjf.run(:com.google.android.gms@264934038@26.49.34 (260800-1044288524):23)
+01-02 14:57:28.487  7869 18428 W Auth    : 	at bvrm.d(:com.google.android.gms@264934038@26.49.34 (260800-1044288524):50)
+01-02 14:57:28.487  7869 18428 W Auth    : 	at bvrm.c(:com.google.android.gms@264934038@26.49.34 (260800-1044288524):27)
+01-02 14:57:28.487  7869 18428 W Auth    : 	at bvrm.run(:com.google.android.gms@264934038@26.49.34 (260800-1044288524):32)
+01-02 14:57:28.487  7869 18428 W Auth    : 	at java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1145)
+01-02 14:57:28.487  7869 18428 W Auth    : 	at java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:644)
+01-02 14:57:28.487  7869 18428 W Auth    : 	at bvxq.run(:com.google.android.gms@264934038@26.49.34 (260800-1044288524):8)
+01-02 14:57:28.487  7869 18428 W Auth    : 	at java.lang.Thread.run(Thread.java:1012)
+01-02 14:57:28.487  7869 18428 W Auth    : Caused by: duvg: Parsing Exception
+01-02 14:57:28.487  7869 18428 W Auth    : 	at duwh.jg(:com.google.android.gms@264934038@26.49.34 (260800-1044288524):15)
+01-02 14:57:28.487  7869 18428 W Auth    : 	at ivet.run(:com.google.android.gms@264934038@26.49.34 (260800-1044288524):55)
+01-02 14:57:28.487  7869 18428 W Auth    : 	at bvrm.d(:com.google.android.gms@264934038@26.49.34 (260800-1044288524):50)
+01-02 14:57:28.487  7869 18428 W Auth    : 	at bvrm.c(:com.google.android.gms@264934038@26.49.34 (260800-1044288524):5)
+01-02 14:57:28.487  7869 18428 W Auth    : 	... 5 more
+01-02 14:57:28.487  7869 18428 W Auth    : Caused by: jvjn: Protocol message end-group tag did not match expected tag.
+01-02 14:57:28.487  7869 18428 W Auth    : 	at jvle.a(:com.google.android.gms@264934038@26.49.34 (260800-1044288524):56)
+01-02 14:57:28.487  7869 18428 W Auth    : 	at jvkd.i(:com.google.android.gms@264934038@26.49.34 (260800-1044288524):427)
+01-02 14:57:28.487  7869 18428 W Auth    : 	at jvin.R(:com.google.android.gms@264934038@26.49.34 (260800-1044288524):22)
+01-02 14:57:28.487  7869 18428 W Auth    : 	at jvii.q(:com.google.android.gms@264934038@26.49.34 (260800-1044288524):3)
+01-02 14:57:28.487  7869 18428 W Auth    : 	at jvgk.e(:com.google.android.gms@264934038@26.49.34 (260800-1044288524):7)
+01-02 14:57:28.487  7869 18428 W Auth    : 	at jvgk.b(:com.google.android.gms@264934038@26.49.34 (260800-1044288524):1)
+01-02 14:57:28.487  7869 18428 W Auth    : 	at jvgk.m(:com.google.android.gms@264934038@26.49.34 (260800-1044288524):1)
+01-02 14:57:28.487  7869 18428 W Auth    : 	at duwg.a(:com.google.android.gms@264934038@26.49.34 (260800-1044288524):11)
+01-02 14:57:28.487  7869 18428 W Auth    : 	at duwk.call(:com.google.android.gms@264934038@26.49.34 (260800-1044288524):8)
+01-02 14:57:28.487  7869 18428 W Auth    : 	at java.util.concurrent.FutureTask.run(FutureTask.java:264)
+01-02 14:57:28.487  7869 18428 W Auth    : 	... 7 more
+01-02 14:57:28.488  7869 18428 W Auth    : [DeviceKeyStore] Cannot load key: Device key file not found. [CONTEXT service_id=343 ]
+01-02 14:57:28.513  7869  7964 D TrafficStats: tagSocket(95) with statsTag=0xc000609, statsUid=10145
+01-02 14:57:28.568  7869 18471 W GlsClientGrpc: Voilatile gRPC failure INVALID_ARGUMENT: Application credential header not valid. Please fix the client to pass a valid application credential header. [CONTEXT service_id=6 ]
+01-02 14:57:28.568  7869 18471 W GlsClientGrpc: kpmu: INVALID_ARGUMENT: Application credential header not valid. Please fix the client to pass a valid application credential header.
+01-02 14:57:28.568  7869 18471 W GlsClientGrpc: 	at iblr.a(:com.google.android.gms@264934038@26.49.34 (260800-1044288524):44)
+01-02 14:57:28.568  7869 18471 W GlsClientGrpc: 	at idad.call(:com.google.android.gms@264934038@26.49.34 (260800-1044288524):462)
+01-02 14:57:28.568  7869 18471 W GlsClientGrpc: 	at java.util.concurrent.FutureTask.run(FutureTask.java:264)
+01-02 14:57:28.568  7869 18471 W GlsClientGrpc: 	at bvrm.d(:com.google.android.gms@264934038@26.49.34 (260800-1044288524):50)
+01-02 14:57:28.568  7869 18471 W GlsClientGrpc: 	at bvrm.c(:com.google.android.gms@264934038@26.49.34 (260800-1044288524):5)
+01-02 14:57:28.568  7869 18471 W GlsClientGrpc: 	at bvrm.run(:com.google.android.gms@264934038@26.49.34 (260800-1044288524):32)
+01-02 14:57:28.568  7869 18471 W GlsClientGrpc: 	at java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1145)
+01-02 14:57:28.568  7869 18471 W GlsClientGrpc: 	at java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:644)
+01-02 14:57:28.568  7869 18471 W GlsClientGrpc: 	at bvxq.run(:com.google.android.gms@264934038@26.49.34 (260800-1044288524):8)
+01-02 14:57:28.568  7869 18471 W GlsClientGrpc: 	at java.lang.Thread.run(Thread.java:1012)
+01-02 14:57:28.568  7869 18471 I FrewleTileCacheManagerV: (REDACTED) Fetched %d AP models from cache
+01-02 14:57:28.570  7869  7927 I ActivityScheduler: nextTriggerTime: 5010645, in 204379ms, detectorType: 39, FULL_TYPE alarmWindowMillis: 80000
+01-02 14:57:33.960   539   798 W IPCThreadState: Sending oneway calls to frozen process.
+01-02 14:57:33.960   539   798 W IPCThreadState: Sending oneway calls to frozen process.
+01-02 14:57:33.961  4533  4608 I BugleRcsEngine: Connected state: [1], networkType: [WIFI] [CONTEXT thread_id=60 ]
+01-02 14:57:33.961  4533  4607 I BugleRcsEngine: handleMessage processing message:[NOTIFY_UPTIME_IGNORE_STATE_CHANGED] with [non-null]:RcsEngineImpl reference [CONTEXT log_prefix="RcsEngineImpl[DUAL_REG]:[9f38e5a8-7406]>Handler" thread_id=59 ]
+01-02 14:57:33.962   539   798 W IPCThreadState: Sending oneway calls to frozen process.
+01-02 14:57:33.962   539   798 W IPCThreadState: Sending oneway calls to frozen process.
+01-02 14:57:33.962  7869  8640 I NearbyMediums: Wifi changed new SSID: [REDACTED]
+01-02 14:57:33.962  7869  8640 I NearbyMediums: WifiLanConnectivityInfo is not changed, skip notify.
+01-02 14:57:33.963  7869  7974 I NullBinder: NullBinder for android.net.action.RECOMMEND_NETWORKS triggering remote TransactionTooLargeException due to Service without Chimera impl, calling uid: 1000, calling pid: 0
+01-02 14:57:33.963  7869  7974 W gle.android.gms: Large reply transaction of 1056768 bytes, interface descriptor , code 1
+01-02 14:57:33.964  4533  4607 I BugleRcsEngine: No RCS Configuration was found in Bugle for simID: redacted-pii:sim_id[chars:20,last3:897] [CONTEXT log_prefix="ProvisioningEngineDataRetriever" thread_id=59 ]
+01-02 14:57:34.462  7869  8640 I NearbySharing: Network state changed: NetworkState(isRestricted=false, isOnline=true, isCongested=false, isMetered=false, isWifiConnected=true)
+01-02 14:57:39.578  7869  8640 I WCollector: A WeatherPressureObservation was dropped due to no location data.
+01-02 14:57:40.670   539   628 I UsageStatsService: User[0] Flushing usage stats to disk
+01-02 14:57:41.271  7869  7869 D BoundBrokerSvc: onUnbind: Intent { act=com.google.android.gms.safetynet.service.START pkg=com.google.android.gms }
+01-02 14:57:43.404  7869  7869 D BoundBrokerSvc: onUnbind: Intent { act=com.google.android.gms.auth.service.START pkg=com.google.android.gms }
+01-02 14:57:55.152   539   951 D WifiNl80211Manager: Scan result ready event
+01-02 14:57:55.152   539   951 D WifiNative: Scan result ready event
+01-02 14:57:55.154   539   791 I HalDevMgr: bestIfaceCreationProposal is null, requestIface=STA, existingIface=[name=wlan0 type=STA]
+01-02 14:57:56.290  7869  7869 D BoundBrokerSvc: onBind: Intent { act=com.google.android.gms.safetynet.service.START pkg=com.google.android.gms }
+01-02 14:57:56.290  7869  7869 D BoundBrokerSvc: Loading bound service for intent: Intent { act=com.google.android.gms.safetynet.service.START pkg=com.google.android.gms }
+01-02 14:57:56.760  1497  1763 I BistoHotwordHelper: (REDACTED) getHotwordActive::active query: %s, watch: %s, devices connected: %s
+01-02 14:57:57.990   539   798 W IPCThreadState: Sending oneway calls to frozen process.
+01-02 14:57:57.990  4533  4607 I BugleRcsEngine: handleMessage processing message:[NOTIFY_UPTIME_IGNORE_STATE_CHANGED] with [non-null]:RcsEngineImpl reference [CONTEXT log_prefix="RcsEngineImpl[DUAL_REG]:[9f38e5a8-7406]>Handler" thread_id=59 ]
+01-02 14:57:57.990  4533  4608 I BugleRcsEngine: Connected state: [1], networkType: [WIFI] [CONTEXT thread_id=60 ]
+01-02 14:57:57.991   539   798 W IPCThreadState: Sending oneway calls to frozen process.
+01-02 14:57:57.992   539   798 W IPCThreadState: Sending oneway calls to frozen process.
+01-02 14:57:57.992  7869  8640 I NearbyMediums: Wifi changed new SSID: [REDACTED]
+01-02 14:57:57.992   539   798 W IPCThreadState: Sending oneway calls to frozen process.
+01-02 14:57:57.992  7869  8640 I NearbyMediums: WifiLanConnectivityInfo is not changed, skip notify.
+01-02 14:57:57.992  7869  7877 I NullBinder: NullBinder for android.net.action.RECOMMEND_NETWORKS triggering remote TransactionTooLargeException due to Service without Chimera impl, calling uid: 1000, calling pid: 0
+01-02 14:57:57.992  7869  7877 W gle.android.gms: Large reply transaction of 1056768 bytes, interface descriptor , code 1
+01-02 14:57:57.994  4533  4607 I BugleRcsEngine: No RCS Configuration was found in Bugle for simID: redacted-pii:sim_id[chars:20,last3:897] [CONTEXT log_prefix="ProvisioningEngineDataRetriever" thread_id=59 ]
+01-02 14:57:58.493  7869  8346 I NearbySharing: Network state changed: NetworkState(isRestricted=false, isOnline=true, isCongested=false, isMetered=false, isWifiConnected=true)
+01-02 14:58:00.001  1530  1834 I AiAiEcho: Predicting[0]:  [CONTEXT sampling_count=5 ]
+01-02 14:58:00.001  1530  1834 I AiAiEcho: EchoTargets: 
+01-02 14:58:00.001  1530  1834 I AiAiEcho: Filtered by AiAi flag check: 
+01-02 14:58:00.001  1530  1834 I AiAiEcho: [CONTEXT ratelimit_period="10 SECONDS" ]
+01-02 14:58:00.001  1530  1834 I AiAiEcho: Ranked targets strategy: SORT, count: 0, ranking metadata:  [CONTEXT ratelimit_period="10 SECONDS" ]
+01-02 14:58:00.001  1530  1834 I AiAiEcho: #remoteViewsTwiddler: feature disabled.
+01-02 14:58:00.001  1530  1834 I AiAiEcho: Predicting[0]:  [CONTEXT sampling_count=5 ]
+01-02 14:58:00.001  1530  1834 I AiAiEcho: EchoTargets: 
+01-02 14:58:00.001  1530  1834 I AiAiEcho: Filtered by AiAi flag check: 
+01-02 14:58:00.001  1530  1834 I AiAiEcho: [CONTEXT ratelimit_period="10 SECONDS" ]
+01-02 14:58:00.001  1530  1834 I AiAiEcho: Ranked targets strategy: SORT, count: 0, ranking metadata:  [CONTEXT ratelimit_period="10 SECONDS" ]
+01-02 14:58:00.001  1530  1834 I AiAiEcho: #remoteViewsTwiddler: feature disabled.
+01-02 14:58:00.001  1530  1834 I AiAiEcho: #postPredictionTargets: Sending updates to UISurface lockscreen with targets# 0 (types=[])
+01-02 14:58:00.001  1530  1834 I AiAiEcho: #postPredictionTargets: Sending updates to UISurface home with targets# 0 (types=[])
+01-02 14:58:00.002  1184  1184 D SsBaseTemplateCard: No text view can be set up
+01-02 14:58:00.002  1184  1184 D SsBaseTemplateCard: Passed-in item info is null
+01-02 14:58:00.002  1184  1184 D SsBaseTemplateCard: Passed-in item info is null
+01-02 14:58:00.002  1184  1184 D SsBaseTemplateCard: Passed-in item info is null
+01-02 14:58:00.002  1184  1184 I SsBaseTemplateCard: Secondary card pane is null
+01-02 14:58:00.012   878   878 W PageIndicator: Total number of pages invalid: 0. Assuming 1 page.
+01-02 14:58:00.013  1184  1618 D EGL_emulation: app_time_stats: avg=59996.41ms min=59996.41ms max=59996.41ms count=1
+01-02 14:58:00.037   878  1054 D EGL_emulation: app_time_stats: avg=39663.67ms min=39663.67ms max=39663.67ms count=1
+01-02 14:58:00.042   485 11475 D BufferPoolAccessor2.0: bufferpool2 0x7fb3f0eb6a38 : 1(524288 size) total buffers - 1(524288 size) used buffers - 4794/4887 (recycle/alloc) - 126/4886 (fetch/transfer)
+01-02 14:58:08.043   485   876 D BufferPoolAccessor2.0: bufferpool2 0x7fb3f0eb6a38 : 1(524288 size) total buffers - 0(0 size) used buffers - 4804/4897 (recycle/alloc) - 127/4897 (fetch/transfer)
+01-02 14:58:08.043   485   876 D BufferPoolAccessor2.0: evictor expired: 1, evicted: 1
+01-02 14:58:11.344  7869  7869 D BoundBrokerSvc: onUnbind: Intent { act=com.google.android.gms.safetynet.service.START pkg=com.google.android.gms }
+01-02 14:58:26.298  7869  7869 D BoundBrokerSvc: onBind: Intent { act=com.google.android.gms.safetynet.service.START pkg=com.google.android.gms }
+01-02 14:58:26.298  7869  7869 D BoundBrokerSvc: Loading bound service for intent: Intent { act=com.google.android.gms.safetynet.service.START pkg=com.google.android.gms }
+01-02 14:58:28.027   539   798 W IPCThreadState: Sending oneway calls to frozen process.
+01-02 14:58:28.027   539   798 W IPCThreadState: Sending oneway calls to frozen process.
+01-02 14:58:28.028   539   798 W IPCThreadState: Sending oneway calls to frozen process.
+01-02 14:58:28.028   539   798 W IPCThreadState: Sending oneway calls to frozen process.
+01-02 14:58:28.028  4533  4608 I BugleRcsEngine: Connected state: [1], networkType: [WIFI] [CONTEXT thread_id=60 ]
+01-02 14:58:28.028  7869  8640 I NearbyMediums: Wifi changed new SSID: [REDACTED]
+01-02 14:58:28.028  7869  8640 I NearbyMediums: WifiLanConnectivityInfo is not changed, skip notify.
+01-02 14:58:28.029  7869  7974 I NullBinder: NullBinder for android.net.action.RECOMMEND_NETWORKS triggering remote TransactionTooLargeException due to Service without Chimera impl, calling uid: 1000, calling pid: 0
+01-02 14:58:28.029  7869  7974 W gle.android.gms: Large reply transaction of 1056768 bytes, interface descriptor , code 1
+01-02 14:58:28.029  4533  4607 I BugleRcsEngine: handleMessage processing message:[NOTIFY_UPTIME_IGNORE_STATE_CHANGED] with [non-null]:RcsEngineImpl reference [CONTEXT log_prefix="RcsEngineImpl[DUAL_REG]:[9f38e5a8-7406]>Handler" thread_id=59 ]
+01-02 14:58:28.031  4533  4607 I BugleRcsEngine: No RCS Configuration was found in Bugle for simID: redacted-pii:sim_id[chars:20,last3:897] [CONTEXT log_prefix="ProvisioningEngineDataRetriever" thread_id=59 ]
+01-02 14:58:28.529  7869  8640 I NearbySharing: Network state changed: NetworkState(isRestricted=false, isOnline=true, isCongested=false, isMetered=false, isWifiConnected=true)
+01-02 14:58:41.348  7869  7869 D BoundBrokerSvc: onUnbind: Intent { act=com.google.android.gms.safetynet.service.START pkg=com.google.android.gms }
+01-02 14:58:56.328  7869  7869 D BoundBrokerSvc: onBind: Intent { act=com.google.android.gms.safetynet.service.START pkg=com.google.android.gms }
+01-02 14:58:56.328  7869  7869 D BoundBrokerSvc: Loading bound service for intent: Intent { act=com.google.android.gms.safetynet.service.START pkg=com.google.android.gms }
+01-02 14:58:56.760  1497  1730 I BistoHotwordHelper: (REDACTED) getHotwordActive::active query: %s, watch: %s, devices connected: %s
+01-02 14:58:59.372 18546 18546 W BpBinder: Linking to death on android.gui.ISurfaceComposer but there are no threads (yet?) listening to incoming transactions. See ProcessState::startThreadPool and ProcessState::setThreadPoolMaxThreadCount. Generally you should setup the binder threadpool before other initialization steps.
+01-02 14:58:59.372 18546 18546 W ProcessState: Extra binder thread started, but 0 threads requested. Do not use *startThreadPool when zero threads are requested.
+01-02 14:58:59.384   138   138 I hwservicemanager: getTransport: Cannot find entry android.hardware.graphics.mapper@4.0::IMapper/default in either framework or device VINTF manifest.
+01-02 14:58:59.384 18546 18547 I Gralloc4: mapper 4.x is not supported
+01-02 14:59:00.003  1530  1834 I AiAiEcho: Predicting[0]:  [CONTEXT sampling_count=5 ]
+01-02 14:59:00.003  1530  1834 I AiAiEcho: EchoTargets: 
+01-02 14:59:00.003  1530  1834 I AiAiEcho: Filtered by AiAi flag check: 
+01-02 14:59:00.003  1530  1834 I AiAiEcho: [CONTEXT ratelimit_period="10 SECONDS" ]
+01-02 14:59:00.003  1530  1834 I AiAiEcho: Ranked targets strategy: SORT, count: 0, ranking metadata:  [CONTEXT ratelimit_period="10 SECONDS" ]
+01-02 14:59:00.003  1530  1834 I AiAiEcho: #remoteViewsTwiddler: feature disabled.
+01-02 14:59:00.003  1530  1834 I AiAiEcho: Predicting[0]:  [CONTEXT sampling_count=5 ]
+01-02 14:59:00.003  1530  1834 I AiAiEcho: EchoTargets: 
+01-02 14:59:00.003  1530  1834 I AiAiEcho: Filtered by AiAi flag check: 
+01-02 14:59:00.003  1530  1834 I AiAiEcho: [CONTEXT ratelimit_period="10 SECONDS" ]
+01-02 14:59:00.003  1530  1834 I AiAiEcho: Ranked targets strategy: SORT, count: 0, ranking metadata:  [CONTEXT ratelimit_period="10 SECONDS" ]
+01-02 14:59:00.003  1530  1834 I AiAiEcho: #remoteViewsTwiddler: feature disabled.
+01-02 14:59:00.003  1530  1834 I AiAiEcho: #postPredictionTargets: Sending updates to UISurface lockscreen with targets# 0 (types=[])
+01-02 14:59:00.003  1530  1834 I AiAiEcho: #postPredictionTargets: Sending updates to UISurface home with targets# 0 (types=[])
+01-02 14:59:00.004  1184  1184 D SsBaseTemplateCard: No text view can be set up
+01-02 14:59:00.004  1184  1184 D SsBaseTemplateCard: Passed-in item info is null
+01-02 14:59:00.004  1184  1184 D SsBaseTemplateCard: Passed-in item info is null
+01-02 14:59:00.004  1184  1184 D SsBaseTemplateCard: Passed-in item info is null
+01-02 14:59:00.004  1184  1184 I SsBaseTemplateCard: Secondary card pane is null
+01-02 14:59:00.007   878   878 W PageIndicator: Total number of pages invalid: 0. Assuming 1 page.
+01-02 14:59:00.013  1184  1618 D EGL_emulation: app_time_stats: avg=60000.74ms min=60000.74ms max=60000.74ms count=1
+01-02 14:59:00.057   878  1054 D EGL_emulation: app_time_stats: avg=60020.44ms min=60020.44ms max=60020.44ms count=1
+01-02 14:59:00.060   485 11475 D BufferPoolAccessor2.0: bufferpool2 0x7fb3f0eb6a38 : 1(524288 size) total buffers - 1(524288 size) used buffers - 4804/4898 (recycle/alloc) - 127/4897 (fetch/transfer)
+01-02 14:59:01.073  4533  4607 I BugleRcsEngine: handleMessage processing message:[NOTIFY_UPTIME_IGNORE_STATE_CHANGED] with [non-null]:RcsEngineImpl reference [CONTEXT log_prefix="RcsEngineImpl[DUAL_REG]:[9f38e5a8-7406]>Handler" thread_id=59 ]
+01-02 14:59:01.073  7869  8155 I NullBinder: NullBinder for android.net.action.RECOMMEND_NETWORKS triggering remote TransactionTooLargeException due to Service without Chimera impl, calling uid: 1000, calling pid: 0
+01-02 14:59:01.073  7869  8155 W gle.android.gms: Large reply transaction of 1056768 bytes, interface descriptor , code 1
+01-02 14:59:01.073   539   798 W IPCThreadState: Sending oneway calls to frozen process.
+01-02 14:59:01.073   539   798 W IPCThreadState: Sending oneway calls to frozen process.
+01-02 14:59:01.074  4533  4608 I BugleRcsEngine: Connected state: [1], networkType: [WIFI] [CONTEXT thread_id=60 ]
+01-02 14:59:01.075   539   798 W IPCThreadState: Sending oneway calls to frozen process.
+01-02 14:59:01.076   539   798 W IPCThreadState: Sending oneway calls to frozen process.
+01-02 14:59:01.076  7869  8640 I NearbyMediums: Wifi changed new SSID: [REDACTED]
+01-02 14:59:01.076  7869  8640 I NearbyMediums: WifiLanConnectivityInfo is not changed, skip notify.
+01-02 14:59:01.076  4533  4607 I BugleRcsEngine: No RCS Configuration was found in Bugle for simID: redacted-pii:sim_id[chars:20,last3:897] [CONTEXT log_prefix="ProvisioningEngineDataRetriever" thread_id=59 ]
+01-02 14:59:01.575  7869  8640 I NearbySharing: Network state changed: NetworkState(isRestricted=false, isOnline=true, isCongested=false, isMetered=false, isWifiConnected=true)
+01-02 14:59:08.061   485   876 D BufferPoolAccessor2.0: bufferpool2 0x7fb3f0eb6a38 : 1(524288 size) total buffers - 0(0 size) used buffers - 4816/4910 (recycle/alloc) - 128/4910 (fetch/transfer)
+01-02 14:59:08.061   485   876 D BufferPoolAccessor2.0: evictor expired: 1, evicted: 1
+01-02 14:59:11.373  7869  7869 D BoundBrokerSvc: onUnbind: Intent { act=com.google.android.gms.safetynet.service.START pkg=com.google.android.gms }
+01-02 14:59:26.355  7869  7869 D BoundBrokerSvc: onBind: Intent { act=com.google.android.gms.safetynet.service.START pkg=com.google.android.gms }
+01-02 14:59:26.356  7869  7869 D BoundBrokerSvc: Loading bound service for intent: Intent { act=com.google.android.gms.safetynet.service.START pkg=com.google.android.gms }
+01-02 14:59:30.373   878  1054 D EGL_emulation: app_time_stats: avg=15157.79ms min=315.36ms max=30000.22ms count=2
+01-02 14:59:30.404   485 11475 D BufferPoolAccessor2.0: bufferpool2 0x7fb3f0eb6a38 : 1(524288 size) total buffers - 1(524288 size) used buffers - 4816/4911 (recycle/alloc) - 128/4910 (fetch/transfer)
+01-02 14:59:31.110   539   798 W IPCThreadState: Sending oneway calls to frozen process.
+01-02 14:59:31.110   539   798 W IPCThreadState: Sending oneway calls to frozen process.
+01-02 14:59:31.110   539   798 W IPCThreadState: Sending oneway calls to frozen process.
+01-02 14:59:31.111   539   798 W IPCThreadState: Sending oneway calls to frozen process.
+01-02 14:59:31.111  7869  8640 I NearbyMediums: Wifi changed new SSID: [REDACTED]
+01-02 14:59:31.111  7869  8640 I NearbyMediums: WifiLanConnectivityInfo is not changed, skip notify.
+01-02 14:59:31.111  7869  7974 I NullBinder: NullBinder for android.net.action.RECOMMEND_NETWORKS triggering remote TransactionTooLargeException due to Service without Chimera impl, calling uid: 1000, calling pid: 0
+01-02 14:59:31.111  7869  7974 W gle.android.gms: Large reply transaction of 1056768 bytes, interface descriptor , code 1
+01-02 14:59:31.112  4533  4607 I BugleRcsEngine: handleMessage processing message:[NOTIFY_UPTIME_IGNORE_STATE_CHANGED] with [non-null]:RcsEngineImpl reference [CONTEXT log_prefix="RcsEngineImpl[DUAL_REG]:[9f38e5a8-7406]>Handler" thread_id=59 ]
+01-02 14:59:31.112  4533  4608 I BugleRcsEngine: Connected state: [1], networkType: [WIFI] [CONTEXT thread_id=60 ]
+01-02 14:59:31.114  4533  4607 I BugleRcsEngine: No RCS Configuration was found in Bugle for simID: redacted-pii:sim_id[chars:20,last3:897] [CONTEXT log_prefix="ProvisioningEngineDataRetriever" thread_id=59 ]
+01-02 14:59:31.612  7869  8640 I NearbySharing: Network state changed: NetworkState(isRestricted=false, isOnline=true, isCongested=false, isMetered=false, isWifiConnected=true)
+01-02 14:59:37.409   485   876 D BufferPoolAccessor2.0: bufferpool2 0x7fb3f0eb6a38 : 1(524288 size) total buffers - 0(0 size) used buffers - 4826/4921 (recycle/alloc) - 129/4921 (fetch/transfer)
+01-02 14:59:37.410   485   876 D BufferPoolAccessor2.0: evictor expired: 1, evicted: 1
+01-02 14:59:41.392  7869  7869 D BoundBrokerSvc: onUnbind: Intent { act=com.google.android.gms.safetynet.service.START pkg=com.google.android.gms }
+01-02 14:59:44.980   979  1864 D ApfFilter: (wlan0): Ignoring RA RA fe80::2 -> ff02::1 1800s fec0::/64 86400s/14400s  which matches RA fe80::2 -> ff02::1 1800s fec0::/64 86400s/14400s 
+01-02 14:59:56.372  7869  7869 D BoundBrokerSvc: onBind: Intent { act=com.google.android.gms.safetynet.service.START pkg=com.google.android.gms }
+01-02 14:59:56.372  7869  7869 D BoundBrokerSvc: Loading bound service for intent: Intent { act=com.google.android.gms.safetynet.service.START pkg=com.google.android.gms }
+01-02 14:59:56.761  1497  1730 I BistoHotwordHelper: (REDACTED) getHotwordActive::active query: %s, watch: %s, devices connected: %s
+01-02 15:00:00.001  1530  1834 I AiAiEcho: Predicting[0]:  [CONTEXT sampling_count=5 ]
+01-02 15:00:00.001  1530  1834 I AiAiEcho: EchoTargets: 
+01-02 15:00:00.001  1530  1834 I AiAiEcho: Filtered by AiAi flag check: 
+01-02 15:00:00.001  1530  1834 I AiAiEcho: [CONTEXT ratelimit_period="10 SECONDS" ]
+01-02 15:00:00.001  1530  1834 I AiAiEcho: Ranked targets strategy: SORT, count: 0, ranking metadata:  [CONTEXT ratelimit_period="10 SECONDS" ]
+01-02 15:00:00.001  1530  1834 I AiAiEcho: #remoteViewsTwiddler: feature disabled.
+01-02 15:00:00.001  1530  1834 I AiAiEcho: Predicting[0]:  [CONTEXT sampling_count=5 ]
+01-02 15:00:00.001  1530  1834 I AiAiEcho: EchoTargets: 
+01-02 15:00:00.001  1530  1834 I AiAiEcho: Filtered by AiAi flag check: 
+01-02 15:00:00.001  1530  1834 I AiAiEcho: [CONTEXT ratelimit_period="10 SECONDS" ]
+01-02 15:00:00.001  1530  1834 I AiAiEcho: Ranked targets strategy: SORT, count: 0, ranking metadata:  [CONTEXT ratelimit_period="10 SECONDS" ]
+01-02 15:00:00.001  1530  1834 I AiAiEcho: #remoteViewsTwiddler: feature disabled.
+01-02 15:00:00.001  1530  1834 I AiAiEcho: #postPredictionTargets: Sending updates to UISurface lockscreen with targets# 0 (types=[])
+01-02 15:00:00.001  1530  1834 I AiAiEcho: #postPredictionTargets: Sending updates to UISurface home with targets# 0 (types=[])
+01-02 15:00:00.001  1184  1184 D SsBaseTemplateCard: No text view can be set up
+01-02 15:00:00.001  1184  1184 D SsBaseTemplateCard: Passed-in item info is null
+01-02 15:00:00.001  1184  1184 D SsBaseTemplateCard: Passed-in item info is null
+01-02 15:00:00.001  1184  1184 D SsBaseTemplateCard: Passed-in item info is null
+01-02 15:00:00.001   878   878 W PageIndicator: Total number of pages invalid: 0. Assuming 1 page.
+01-02 15:00:00.001  1184  1184 I SsBaseTemplateCard: Secondary card pane is null
+01-02 15:00:00.002   539   570 D ActivityManager: sync unfroze 8924 com.android.settings for 3
+01-02 15:00:00.003   539   570 D ActivityManager: sync unfroze 5661 com.android.keychain for 10
+01-02 15:00:00.014  1184  1618 D EGL_emulation: app_time_stats: avg=60000.90ms min=60000.90ms max=60000.90ms count=1
+01-02 15:00:00.053   485 11475 D BufferPoolAccessor2.0: bufferpool2 0x7fb3f0eb6a38 : 1(524288 size) total buffers - 1(524288 size) used buffers - 4826/4922 (recycle/alloc) - 129/4921 (fetch/transfer)
+01-02 15:00:00.066   878  1054 D EGL_emulation: app_time_stats: avg=29693.12ms min=29693.12ms max=29693.12ms count=1
+01-02 15:00:00.072  8924  8940 D BatteryUsageDataLoader: loadUsageDataSafely() in the AsyncTask
+01-02 15:00:00.082  8924  8924 D PeriodicJobReceiver: refresh periodic job from action=com.android.settings.battery.action.PERIODIC_JOB_UPDATE
+01-02 15:00:00.084   539  2230 W BatteryExternalStatsWorker: error reading Bluetooth stats: 11
+01-02 15:00:00.086   539  1468 D TelephonyManager: requestModemActivityInfo: Sending result to app: ModemActivityInfo{ mTimestamp=4957782 mSleepTimeMs=0 mIdleTimeMs=4957768 mActivityStatsTechSpecificInfo=[{mRat=UNKNOWN,mFrequencyRange=UNKNOWN,mTxTimeMs[]=[0, 0, 0, 0, 0],mRxTimeMs=0}]}
+01-02 15:00:00.101  8924  8924 D PeriodicJobManager: schedule next alarm job at Jan 02, 2027, 16:00:00
+01-02 15:00:00.127  8924  8940 W DataProcessor: shouldShowBatteryAttributionList(): 0.1
+01-02 15:00:00.127  8924  8940 W BatteryUsageDataLoader: getBatteryEntryList() returns null or empty content
+01-02 15:00:00.127  8924  8940 D BatteryUsageDataLoader: getBatteryUsageStats() in 55/ms
+01-02 15:00:00.131  8924  8940 D DatabaseUtils: insert() data into database with isFullChargeStart:false
+01-02 15:00:00.131  8924  8940 D DatabaseUtils: sendBatteryEntryData() size=1 in 4/ms
+01-02 15:00:00.132  8924  8940 D BatteryUsageContentProvider: getQueryUserId from uri: content://com.android.settings.battery.usage.provider/appUsageLatestTimestamp?userid=0
+01-02 15:00:00.133  8924  8940 D BatteryUsageContentProvider: getAppUsageLatestTimestamp() for user 0 in 1/ms
+01-02 15:00:00.134  8924  8927 W ndroid.settings: Missing inline cache for void com.android.settings.fuelgauge.batteryusage.bugreport.BatteryUsageLogUtils.writeLog(android.content.Context, com.android.settings.fuelgauge.BatteryUsageHistoricalLogEntry$Action, java.lang.String)
+01-02 15:00:00.134  8924  8940 D DatabaseUtils: getAppUsageStartTimestampOfUser() userId=0 latestTimestamp=Jan 02, 2027, 13:59:54 in 2/ms
+01-02 15:00:00.134  8924  8940 D DataProcessor: getAppUsageEventsForUser(): 0 from 1798898394812 to 1798902000132 in 0/ms
+01-02 15:00:00.134  8924  8940 D DataProcessor: getAppUsageEvents() for all unlocked users in 2/ms
+01-02 15:00:00.134  8924  8940 W DataProcessor: Read 8 relevant events (14 total) from UsageStatsManager
+01-02 15:00:00.134  8924  8940 D BatteryUsageDataLoader: loadAppUsageData() size=8 in 2/ms
+01-02 15:00:00.137  8924  8940 D DatabaseUtils: insert() app usage events data into database
+01-02 15:00:00.137  8924  8940 D DatabaseUtils: sendAppUsageEventData() size=8 in 3/ms
+01-02 15:00:00.137  8924  8940 D BatteryUsageContentProvider: getLastFullChargeTimestamp() in 0/ms
+01-02 15:00:00.138  8924  8940 D DatabaseUtils: getLastFullChargeTime() lastFullChargeTime=Jan 01, 1970, 00:00:00 in 1/ms
+01-02 15:00:00.138  8924  8940 D DatabaseUtils: getBatteryEvents for timestamp: 1798329600000
+01-02 15:00:00.138  8924  8940 D BatteryUsageContentProvider: getQueryBatteryEventTypes from uri: content://com.android.settings.battery.usage.provider/BatteryEvent?timestamp=1798329600000&batteryEventType=3%2C4
+01-02 15:00:00.138  8924  8940 D BatteryUsageContentProvider: getQueryTimestamp from uri: content://com.android.settings.battery.usage.provider/BatteryEvent?timestamp=1798329600000&batteryEventType=3%2C4
+01-02 15:00:00.138  8924  8940 W BatteryUsageContentProvider: getBatteryEvents() in 0/ms
+01-02 15:00:00.138  8924  8940 D DatabaseUtils: getBatteryEvents size=0 in 0/ms
+01-02 15:00:00.138  8924  8940 D DataProcessManager: getPeriodBatteryLevelData() startTimestamp=Jan 01, 1970, 00:00:00
+01-02 15:00:00.138  8924  8940 D DatabaseUtils: sixDaysAgoTimestamp: Dec 27, 2026, 00:00:00
+01-02 15:00:00.138  8924  8940 D BatteryUsageContentProvider: getQueryTimestamp from uri: content://com.android.settings.battery.usage.provider/BatteryState?timestamp=1798329600000
+01-02 15:00:00.138  8924  8940 D BatteryUsageContentProvider: getBatteryStates() after 1798329600000 in 0/ms
+01-02 15:00:00.138  8924  8940 D DatabaseUtils: getBatteryHistoryMap() size=2 in 0/ms
+01-02 15:00:00.139  8924  8940 D DataProcessor: getHistoryMapWithExpectedTimestamps() size=3 in 0/ms
+01-02 15:00:00.140  8924  8940 D DataProcessManager: execute getBatteryLevelData in 3/ms, batteryLevelRecordEvents.size=0
+01-02 15:00:00.142  8924  8940 D DatabaseUtils: insert() battery event data into database
+01-02 15:00:00.142  8924  8940 D DatabaseUtils: sendBatteryEventData() size=2 in 2/ms
+01-02 15:00:00.142  8924  8940 D BatteryUsageDataLoader: preprocessBatteryUsageSlots() batteryLevelData=dailyBatteryLevels: timestamps: [1798898400121, 1798902000000]; levels: [100, 100]; hourlyBatteryLevelsPerDay: [timestamps: [1798898400121, 1798902000000]; levels: [100, 100]] in 5/ms
+01-02 15:00:00.142  8924  8940 D BatteryUsageDataLoader: loadUsageDataSafely() in 70/ms
+01-02 15:00:00.143  8924  8940 D DatabaseUtils: sixDaysAgoTimestamp: Dec 27, 2026, 00:00:00
+01-02 15:00:00.143  8924  8940 D BatteryUsageContentProvider: getQueryUserIds from uri: content://com.android.settings.battery.usage.provider/AppUsageEvent?timestamp=1798318800000&userid=0
+01-02 15:00:00.143  8924  8940 D BatteryUsageContentProvider: getQueryTimestamp from uri: content://com.android.settings.battery.usage.provider/AppUsageEvent?timestamp=1798318800000&userid=0
+01-02 15:00:00.143  8924  8940 W BatteryUsageContentProvider: getAppUsageEvents() in 0/ms
+01-02 15:00:00.144  8924  8940 D DatabaseUtils: getAppUsageEventForUser userId=0 size=18 in 0/ms
+01-02 15:00:00.144  8924  8940 D DataProcessManager: execute loadDatabaseAppUsageList size=18 in 1/ms
+01-02 15:00:00.144  8924 18579 D DatabaseUtils: getBatteryEvents for timestamp: 1798329600000
+01-02 15:00:00.144  8924 18579 D BatteryUsageContentProvider: getQueryBatteryEventTypes from uri: content://com.android.settings.battery.usage.provider/BatteryEvent?timestamp=1798329600000&batteryEventType=1%2C2
+01-02 15:00:00.144  8924 18579 D BatteryUsageContentProvider: getQueryTimestamp from uri: content://com.android.settings.battery.usage.provider/BatteryEvent?timestamp=1798329600000&batteryEventType=1%2C2
+01-02 15:00:00.144  8924 18579 W BatteryUsageContentProvider: getBatteryEvents() in 0/ms
+01-02 15:00:00.144  8924 18579 D DatabaseUtils: getBatteryEvents size=0 in 0/ms
+01-02 15:00:00.144  8924 18579 D DataProcessManager: execute loadPowerConnectionBatteryEventList size=0 in 0/ms
+01-02 15:00:00.144  8924  8924 D DataProcessManager: batteryEventList is null or empty
+01-02 15:00:00.151  8924 18579 W PowerUsageFeatureProviderGoogleImpl: processBatteryReattributeData: disabled
+01-02 15:00:00.151  8924 18579 D DataProcessManager: execute generateFinalDataAndApplyCallback size=1 in 6/ms
+01-02 15:00:00.155  8924  8924 E SmsApplication: com.google.android.apps.messaging lost android:read_cell_broadcasts:  (fixing)
+01-02 15:00:00.155   539  2577 W AppOpService: Ignored setUidMode call for runtime permission app op: uid = 10141, code = READ_CELL_BROADCASTS, mode = allow, callingUid = 1000, oldMode = allow
+01-02 15:00:00.156   539  2577 W AppOpService: Ignored setUidMode call for runtime permission app op: uid = 1001, code = READ_SMS, mode = allow, callingUid = 1000, oldMode = allow
+01-02 15:00:00.156   539   951 W AppOpService: Ignored setUidMode call for runtime permission app op: uid = 1001, code = RECEIVE_SMS, mode = allow, callingUid = 1000, oldMode = allow
+01-02 15:00:00.156   539   951 W AppOpService: Ignored setUidMode call for runtime permission app op: uid = 1001, code = RECEIVE_WAP_PUSH, mode = allow, callingUid = 1000, oldMode = allow
+01-02 15:00:00.156   539   951 W AppOpService: Ignored setUidMode call for runtime permission app op: uid = 1001, code = SEND_SMS, mode = allow, callingUid = 1000, oldMode = allow
+01-02 15:00:00.156   539   951 W AppOpService: Ignored setUidMode call for runtime permission app op: uid = 1001, code = READ_CELL_BROADCASTS, mode = allow, callingUid = 1000, oldMode = allow
+01-02 15:00:00.157  8924  8924 D DatabaseUtils: insert() battery usage slots data into database
+01-02 15:00:00.157  8924  8924 D DatabaseUtils: sendBatteryUsageSlotData() size=1 in 0/ms
+01-02 15:00:04.153  4533  4608 I BugleRcsEngine: Connected state: [1], networkType: [WIFI] [CONTEXT thread_id=60 ]
+01-02 15:00:04.153  4533  4607 I BugleRcsEngine: handleMessage processing message:[NOTIFY_UPTIME_IGNORE_STATE_CHANGED] with [non-null]:RcsEngineImpl reference [CONTEXT log_prefix="RcsEngineImpl[DUAL_REG]:[9f38e5a8-7406]>Handler" thread_id=59 ]
+01-02 15:00:04.154   539   798 W IPCThreadState: Sending oneway calls to frozen process.
+01-02 15:00:04.154   539   798 W IPCThreadState: Sending oneway calls to frozen process.
+01-02 15:00:04.155  7869  8346 I NearbyMediums: Wifi changed new SSID: [REDACTED]
+01-02 15:00:04.156   539   798 W IPCThreadState: Sending oneway calls to frozen process.
+01-02 15:00:04.156  4533  4607 I BugleRcsEngine: No RCS Configuration was found in Bugle for simID: redacted-pii:sim_id[chars:20,last3:897] [CONTEXT log_prefix="ProvisioningEngineDataRetriever" thread_id=59 ]
+01-02 15:00:04.156   539   798 W IPCThreadState: Sending oneway calls to frozen process.
+01-02 15:00:04.156  7869  8346 I NearbyMediums: WifiLanConnectivityInfo is not changed, skip notify.
+01-02 15:00:04.156  7869  7974 I NullBinder: NullBinder for android.net.action.RECOMMEND_NETWORKS triggering remote TransactionTooLargeException due to Service without Chimera impl, calling uid: 1000, calling pid: 0
+01-02 15:00:04.156  7869  7974 W gle.android.gms: Large reply transaction of 1056768 bytes, interface descriptor , code 1
+01-02 15:00:04.656  7869  8346 I NearbySharing: Network state changed: NetworkState(isRestricted=false, isOnline=true, isCongested=false, isMetered=false, isWifiConnected=true)
+01-02 15:00:08.062   485   876 D BufferPoolAccessor2.0: bufferpool2 0x7fb3f0eb6a38 : 1(524288 size) total buffers - 0(0 size) used buffers - 4836/4932 (recycle/alloc) - 130/4932 (fetch/transfer)
+01-02 15:00:08.062   485   876 D BufferPoolAccessor2.0: evictor expired: 1, evicted: 1
+01-02 15:00:11.417  7869  7869 D BoundBrokerSvc: onUnbind: Intent { act=com.google.android.gms.safetynet.service.START pkg=com.google.android.gms }
+01-02 15:00:20.020   539   637 D ActivityManager: freezing 8924 com.android.settings
+01-02 15:00:20.020   539   637 D ActivityManager: freezing 5661 com.android.keychain
+01-02 15:00:26.389  7869  7869 D BoundBrokerSvc: onBind: Intent { act=com.google.android.gms.safetynet.service.START pkg=com.google.android.gms }
+01-02 15:00:26.389  7869  7869 D BoundBrokerSvc: Loading bound service for intent: Intent { act=com.google.android.gms.safetynet.service.START pkg=com.google.android.gms }
+01-02 15:00:29.801   878   878 D ZenModeController: Added callback class com.android.systemui.qs.tiles.DndTile$3
+01-02 15:00:29.802   878  1011 I QuickAccessWalletTile: QAW service is unavailable, recreating the wallet client.
+01-02 15:00:29.803   878  1011 D ControlsListingControllerImpl: Subscribing callback, service count: 0
+01-02 15:00:29.806   878   878 D ZenModeController: Removed callback class com.android.systemui.qs.tiles.DndTile$3
+01-02 15:00:29.806   878  1011 D ControlsListingControllerImpl: Unsubscribing callback
+01-02 15:00:32.101 18594 18594 W BpBinder: Linking to death on android.gui.ISurfaceComposer but there are no threads (yet?) listening to incoming transactions. See ProcessState::startThreadPool and ProcessState::setThreadPoolMaxThreadCount. Generally you should setup the binder threadpool before other initialization steps.
+01-02 15:00:32.101 18594 18594 W ProcessState: Extra binder thread started, but 0 threads requested. Do not use *startThreadPool when zero threads are requested.
+01-02 15:00:32.111   138   138 I hwservicemanager: getTransport: Cannot find entry android.hardware.graphics.mapper@4.0::IMapper/default in either framework or device VINTF manifest.
+01-02 15:00:32.111 18594 18595 I Gralloc4: mapper 4.x is not supported
+01-02 15:00:34.195   539   798 W IPCThreadState: Sending oneway calls to frozen process.
+01-02 15:00:34.195   539   798 W IPCThreadState: Sending oneway calls to frozen process.
+01-02 15:00:34.195  4533  4608 I BugleRcsEngine: Connected state: [1], networkType: [WIFI] [CONTEXT thread_id=60 ]
+01-02 15:00:34.195  4533  4607 I BugleRcsEngine: handleMessage processing message:[NOTIFY_UPTIME_IGNORE_STATE_CHANGED] with [non-null]:RcsEngineImpl reference [CONTEXT log_prefix="RcsEngineImpl[DUAL_REG]:[9f38e5a8-7406]>Handler" thread_id=59 ]
+01-02 15:00:34.196   539   798 W IPCThreadState: Sending oneway calls to frozen process.
+01-02 15:00:34.196   539   798 W IPCThreadState: Sending oneway calls to frozen process.
+01-02 15:00:34.197  7869  7894 I NullBinder: NullBinder for android.net.action.RECOMMEND_NETWORKS triggering remote TransactionTooLargeException due to Service without Chimera impl, calling uid: 1000, calling pid: 0
+01-02 15:00:34.197  7869  7894 W gle.android.gms: Large reply transaction of 1056768 bytes, interface descriptor , code 1
+01-02 15:00:34.197  7869  8346 I NearbyMediums: Wifi changed new SSID: [REDACTED]
+01-02 15:00:34.197  7869  8346 I NearbyMediums: WifiLanConnectivityInfo is not changed, skip notify.
+01-02 15:00:34.198  4533  4607 I BugleRcsEngine: No RCS Configuration was found in Bugle for simID: redacted-pii:sim_id[chars:20,last3:897] [CONTEXT log_prefix="ProvisioningEngineDataRetriever" thread_id=59 ]
+01-02 15:00:34.696  7869  8346 I NearbySharing: Network state changed: NetworkState(isRestricted=false, isOnline=true, isCongested=false, isMetered=false, isWifiConnected=true)
+01-02 15:00:35.156   539  2230 D WifiNl80211Manager: Scan result ready event
+01-02 15:00:35.156   539  2230 D WifiNative: Scan result ready event
+01-02 15:00:35.158   539   791 I HalDevMgr: bestIfaceCreationProposal is null, requestIface=STA, existingIface=[name=wlan0 type=STA]
+01-02 15:00:37.199   539   798 W IPCThreadState: Sending oneway calls to frozen process.
+01-02 15:00:37.199  7869  7894 I NullBinder: NullBinder for android.net.action.RECOMMEND_NETWORKS triggering remote TransactionTooLargeException due to Service without Chimera impl, calling uid: 1000, calling pid: 0
+01-02 15:00:37.199  7869  7894 W gle.android.gms: Large reply transaction of 1056768 bytes, interface descriptor , code 1
+01-02 15:00:37.200   539   798 W IPCThreadState: Sending oneway calls to frozen process.
+01-02 15:00:37.200  4533  4608 I BugleRcsEngine: Connected state: [1], networkType: [WIFI] [CONTEXT thread_id=60 ]
+01-02 15:00:37.201  4533  4607 I BugleRcsEngine: handleMessage processing message:[NOTIFY_UPTIME_IGNORE_STATE_CHANGED] with [non-null]:RcsEngineImpl reference [CONTEXT log_prefix="RcsEngineImpl[DUAL_REG]:[9f38e5a8-7406]>Handler" thread_id=59 ]
+01-02 15:00:37.201  7869  8346 I NearbyMediums: Wifi changed new SSID: [REDACTED]
+01-02 15:00:37.201  7869  8346 I NearbyMediums: WifiLanConnectivityInfo is not changed, skip notify.
+01-02 15:00:37.201   539   798 W IPCThreadState: Sending oneway calls to frozen process.
+01-02 15:00:37.201   539   798 W IPCThreadState: Sending oneway calls to frozen process.
+01-02 15:00:37.203  4533  4607 I BugleRcsEngine: No RCS Configuration was found in Bugle for simID: redacted-pii:sim_id[chars:20,last3:897] [CONTEXT log_prefix="ProvisioningEngineDataRetriever" thread_id=59 ]
+01-02 15:00:37.701  7869  8346 I NearbySharing: Network state changed: NetworkState(isRestricted=false, isOnline=true, isCongested=false, isMetered=false, isWifiConnected=true)
+01-02 15:00:41.406  7869  7869 D BoundBrokerSvc: onUnbind: Intent { act=com.google.android.gms.safetynet.service.START pkg=com.google.android.gms }

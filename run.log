@@ -1,0 +1,33 @@
+run.sh started Sat Jan  2 13:37:59 UTC 2027
+=== device diagnostics ===
+google/sdk_gphone64_x86_64/emu64xa:15/AE3A.240806.036/12592187:user/release-keys
+35
+x86_64
+package:com.google.android.apps.nexuslauncher
+package:com.android.settings
+package:com.android.settings.auto_generated_rro_product__
+package:com.android.vending
+package:com.google.android.gms
+package:com.google.android.gms.supervision
+priority=1 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=true
+com.android.settings/.homepage.SettingsHomepageActivity
+priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=true
+com.android.vending/.AssetBrowserActivity
+Physical size: 1080x2340
+Package com.android.settings new state: enabled
+Package com.android.vending new state: enabled
+-rw-r--r-- 1 runner runner 90980 Jan  2 13:36 /tmp/scrcpy-server.jar
+status: {"source": "scrcpy", "err": "", "source_fail": 0, "frames": 3, "bytes": 17855, "idle": 0.0, "clients": 0, "control": true, "saver": false, "root": false, "time": {"end": 0, "now": 1798897095}, "recording": false, "level": "med", "auto": true, "qdelay": null, "screen": [1080, 2340], "log": "2027-01-0
+[server] INFO: Device: [Google] google sdk_gphone64_x86_64 (Android 15)
+2027-01-02 13:38:02 phone_server v19.37 starting, port 8080 source pref auto
+2027-01-02 13:38:02 screen size {'pw': 1080, 'ph': 2340}
+2027-01-02 13:38:02 scrcpy encoder variant 0
+2027-01-02 13:38:02 scrcpy encoder requested: (scrcpy default)
+2027-01-02 13:38:12 stats source=none frames=0 bytes=0 dframes=0 dbytes=0 clients=0 fps=0.0 kbps=0 fps_3m=0.0 kbps_3m=0 samples_3m=0 level=med restarts=0 luma=None wake= variant=0 live_clients=0 live_frames=0 live_kb=0 live_enc=none live_cap_ms=0 live_err= shots=0 shot_bytes=0 err=starting t=1798897092
+2027-01-02 13:38:13 avc encoders: 
+2027-01-02 13:38:13 scrcpy cmd: shell CLASSPATH=/data/local/tmp/scrcpy-server.jar app_process / com.genymobile.scrcpy.Server 3.3.4 log_level=info tunnel_forward=true audio=false control=true raw_stream=true cleanup=false stay_awake=true power_off_on_close=false max_size=800 video_bit_rate=1200000 max_fps=20 video_codec=h264 video_codec_options=i-frame-interval:int=1,profile:int=1,level:int=512,repeat-previous-frame-after:long=200000
+2027-01-02 13:38:15 scrcpy video connected
+apply_config: nothing to apply
+idle for 45 min, stopping
+stop requested (app, page or idle)
+video: 0.0 fps / 0 kbps now, 3-min average 1.1 fps / 1 kbps, level med, source restarts 3
